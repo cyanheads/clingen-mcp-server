@@ -46,6 +46,15 @@ function openNative(path: string, readOnly: boolean): RuntimeDatabase {
   }
 }
 
+/** node:sqlite otherwise binds every Number as REAL, including integral IDs. */
+function bind(params: (string | number | null)[]) {
+  return params.map((value) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0)
+      ? BigInt(value)
+      : value,
+  );
+}
+
 /** Open a native SQLite connection with foreign keys and a bounded lock wait. */
 export function openSqlite(path: string, readOnly = false): Connection {
   const native = openNative(path, readOnly);
@@ -63,13 +72,6 @@ export function openSqlite(path: string, readOnly = false): Connection {
     },
     prepare(sql) {
       const statement = native.prepare(sql);
-      // node:sqlite otherwise binds every Number as REAL, including integral IDs.
-      const bind = (params: (string | number | null)[]) =>
-        params.map((value) =>
-          typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0)
-            ? BigInt(value)
-            : value,
-        );
       return {
         run: (...params) => statement.run(...bind(params)),
         all: (...params) => statement.all(...bind(params)) as Record<string, unknown>[],

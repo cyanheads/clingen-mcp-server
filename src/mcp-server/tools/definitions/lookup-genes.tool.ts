@@ -83,6 +83,10 @@ const missing = z
   })
   .describe('Unresolved gene with follow-up guidance.');
 
+const sourceSymbolHits = z.array(
+  z.object({ input: z.string(), id: z.string(), symbol: z.string() }),
+);
+
 function coverage(n: number, complete: boolean) {
   const status = n
     ? ('curated' as const)
@@ -139,11 +143,9 @@ export const lookupGenes = tool('clingen_lookup_genes', {
       const resolutions = view.resolveGenes(requested);
       const unresolved = requested.filter((_, i) => resolutions[i] === null);
       if (unresolved.length) {
-        const hits = z
-          .array(z.object({ input: z.string(), id: z.string(), symbol: z.string() }))
-          .parse(
-            view.db
-              .prepare(`
+        const hits = sourceSymbolHits.parse(
+          view.db
+            .prepare(`
           WITH wanted(input) AS (SELECT DISTINCT value FROM json_each(?)), matches(input,id) AS (
             SELECT w.input,v.hgnc_id FROM wanted w JOIN validity_assertion v ON v.gene_key=lower(w.input)
             UNION SELECT w.input,d.hgnc_id FROM wanted w JOIN dosage_symbol s ON s.symbol=lower(w.input)
@@ -152,8 +154,8 @@ export const lookupGenes = tool('clingen_lookup_genes', {
             UNION SELECT w.input,v.hgnc_id FROM wanted w JOIN variant_classification v ON v.gene=upper(w.input)
           ) SELECT DISTINCT m.input,g.id,g.symbol FROM matches m JOIN hgnc_genes g ON g.id=m.id ORDER BY g.id
         `)
-              .all(JSON.stringify(unresolved)),
-          );
+            .all(JSON.stringify(unresolved)),
+        );
         for (const [i, input] of requested.entries()) {
           if (resolutions[i] !== null) continue;
           const candidates = hits.filter((hit) => hit.input === input);
@@ -181,6 +183,12 @@ export const lookupGenes = tool('clingen_lookup_genes', {
           else actions.set(fact.hgnc_id, [fact]);
         }
       }
+      const ready = {
+        validity: view.ready(['validity']),
+        dosage: view.ready(['dosage_gene_grch38', 'dosage_web']),
+        actionability: view.ready(['actionability_adult', 'actionability_pediatric']),
+        variants: view.ready(['classifications']),
+      };
       const items = requested.map((input, index) => {
         const r = resolutions[index];
         if (!r || 'candidates' in r)
@@ -195,25 +203,22 @@ export const lookupGenes = tool('clingen_lookup_genes', {
           d = dosages.get(r.id) ?? [],
           a = actions.get(r.id) ?? [],
           vc = variants.get(r.id);
-        const vcReady = view.ready(['classifications']);
         return {
           input,
           found: true as const,
           hgnc_id: r.id,
           symbol: r.symbol,
-          validity: { ...coverage(v.length, view.ready(['validity'])), assertions: v },
+          validity: { ...coverage(v.length, ready.validity), assertions: v },
           dosage: {
-            ...coverage(d.length, view.ready(['dosage_gene_grch38', 'dosage_web'])),
+            ...coverage(d.length, ready.dosage),
             assembly: 'GRCh38' as const,
             assertions: d,
           },
-          actionability: {
-            ...coverage(a.length, view.ready(['actionability_adult', 'actionability_pediatric'])),
-            pairs: a,
-          },
+          actionability: { ...coverage(a.length, ready.actionability), pairs: a },
           variants: {
-            ...coverage(vc?.total ?? 0, vcReady),
-            counts: vc ?? (vcReady ? { total: 0, by_classification: [], by_vcep: [] } : null),
+            ...coverage(vc?.total ?? 0, ready.variants),
+            counts:
+              vc ?? (ready.variants ? { total: 0, by_classification: [], by_vcep: [] } : null),
           },
         };
       });

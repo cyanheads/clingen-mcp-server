@@ -162,13 +162,14 @@ export function geneValidity(db: SqlDb, ids: readonly string[]): Map<string, Val
   return result;
 }
 
+const panelRow = z.object({ name: z.string(), count: z.number() });
+
 /** Exact names and counts of observed Gene Curation Expert Panels. */
 export function validityPanels(db: SqlDb) {
-  const schema = z.object({ name: z.string(), count: z.number() });
   return db
     .prepare(
       'SELECT gcep AS name, count(*) AS count FROM validity_assertion WHERE gcep IS NOT NULL GROUP BY gcep ORDER BY gcep COLLATE NOCASE, gcep',
     )
     .all()
-    .map((row) => schema.parse(row));
+    .map((row) => panelRow.parse(row));
 }
