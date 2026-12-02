@@ -43,7 +43,8 @@ export function resolveGenes(db: SqlDb, inputs: readonly string[]): GeneResoluti
       matched AS (
         SELECT r.position, k.id, k.namespace,
           MIN(CASE k.namespace WHEN 'alias' THEN 1 ELSE 0 END) OVER (PARTITION BY r.position) AS rank
-        FROM requested r JOIN hgnc_keys k ON k.key = r.lookup_key
+        -- Keep requested inputs in the outer loop so each probes the full (namespace,key) index.
+        FROM requested r CROSS JOIN hgnc_keys k ON k.key = r.lookup_key
           AND k.namespace IN ('id', 'current', 'alias')
         WHERE (k.namespace = 'id') = r.is_id
       )
