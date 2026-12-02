@@ -1,0 +1,175 @@
+/** src/tracks/variants/sepio.ts — parse validated SEPIO evidence and attribute contributions. */
+import { z } from '@cyanheads/mcp-ts-core';
+import { uuidPattern, type VariantHeader } from './classifications.js';
+
+const nonempty = z.string().min(1);
+const label = z.object({ label: nonempty });
+const contribution = z.object({
+  contributionDate: z.object({ date: nonempty }).optional(),
+  comments: z.union([z.string(), z.array(z.string())]).optional(),
+});
+const evidenceItem = z.object({
+  id: nonempty.optional(),
+  '@id': nonempty.optional(),
+  type: nonempty,
+  contribution: z.array(contribution).optional(),
+  evidenceLine: z.array(z.unknown()).optional(),
+});
+const evidenceLine = z.object({
+  evidenceItem: z.array(z.unknown()),
+});
+const assessment = z.object({
+  id: nonempty,
+  criterion: z.object({
+    label: nonempty,
+    defaultStrength: label.optional(),
+  }),
+  strength: label.optional(),
+  statementOutcome: z.object({ label: z.enum(['Met', 'Not Met']) }),
+});
+const document = z.object({
+  type: z.literal('VariantPathogenicityInterpretation'),
+  uuid: z.string().regex(uuidPattern),
+  evidenceLine: z.array(z.unknown()),
+  condition: z.object({ id: nonempty.optional(), label: nonempty.optional() }).optional(),
+  variant: z
+    .object({
+      id: nonempty.optional(),
+      relatedIdentifier: z
+        .array(z.object({ id: nonempty.optional(), label: nonempty.optional() }))
+        .optional(),
+    })
+    .optional(),
+  statementOutcome: label.optional(),
+  assertionMethod: z.object({ '@id': nonempty.optional() }).optional(),
+});
+const attribution = {
+  evidence_item_id: z
+    .string()
+    .nullable()
+    .describe('Identifier of the evidence item carrying the contribution, if supplied.'),
+  evidence_item_type: z
+    .string()
+    .describe('Published type of the evidence item carrying the contribution.'),
+};
+export const assessmentSchema = z
+  .object({
+    assessment_id: z.string().describe('Published identifier of the criterion assessment.'),
+    criterion: z.string().describe('ACMG/AMP criterion label as published.'),
+    default_strength: z
+      .string()
+      .optional()
+      .describe('Default strength for the criterion, when supplied.'),
+    strength: z.string().optional().describe('Strength applied in this assessment, when supplied.'),
+    outcome: z.enum(['Met', 'Not Met']).describe('Expert panel determination for this criterion.'),
+    contribution_dates: z
+      .array(
+        z
+          .object({ ...attribution, date: z.string().describe('Contribution date as published.') })
+          .describe('One dated contribution and its evidence item.'),
+      )
+      .describe('Published dates on the assessment and its evidence items.'),
+    comments: z
+      .array(
+        z
+          .object({
+            ...attribution,
+            comment: z.string().describe('Verbatim contribution comment.'),
+          })
+          .describe('One contribution comment and its evidence item.'),
+      )
+      .describe('Published comments on the assessment and its evidence items.'),
+  })
+  .describe('One criterion assessment from the live Evidence Repository.');
+export type Assessment = z.infer<typeof assessmentSchema>;
+
+/** Returns undefined when the response identity or evidence graph is invalid. */
+export function parseSepio(
+  value: unknown,
+  uuid: string,
+): { header: VariantHeader; assessments: Assessment[] } | undefined {
+  try {
+    const root = document.parse(value);
+    if (root.uuid.toLowerCase() !== uuid) return undefined;
+    const assessments: Assessment[] = [];
+
+    function visit(lines: readonly unknown[], owner?: Assessment): void {
+      for (const line of lines) {
+        for (const raw of evidenceLine.parse(line).evidenceItem) {
+          const item = evidenceItem.parse(raw);
+          let current = owner;
+          if (item.type === 'CriterionAssessment') {
+            const found = assessment.parse(raw);
+            current = {
+              assessment_id: found.id,
+              criterion: found.criterion.label,
+              ...(found.criterion.defaultStrength && {
+                default_strength: found.criterion.defaultStrength.label,
+              }),
+              ...(found.strength && { strength: found.strength.label }),
+              outcome: found.statementOutcome.label,
+              contribution_dates: [],
+              comments: [],
+            };
+            assessments.push(current);
+          }
+          if (current) {
+            for (const entry of item.contribution ?? []) {
+              const identity = {
+                evidence_item_id: item.id ?? item['@id'] ?? null,
+                evidence_item_type: item.type,
+              };
+              if (entry.contributionDate)
+                current.contribution_dates.push({ ...identity, date: entry.contributionDate.date });
+              for (const comment of typeof entry.comments === 'string'
+                ? [entry.comments]
+                : (entry.comments ?? [])) {
+                current.comments.push({ ...identity, comment });
+              }
+            }
+          }
+          if (item.evidenceLine) visit(item.evidenceLine, current);
+        }
+      }
+    }
+    visit(root.evidenceLine);
+    const caid = /^CAR:(CA\d+)$/.exec(root.variant?.id ?? '')?.[1] ?? null;
+    const mondo = /^MONDO:\d{7}$/.test(root.condition?.id ?? '')
+      ? (root.condition?.id ?? null)
+      : null;
+    const clinvar =
+      root.variant?.relatedIdentifier?.flatMap(({ id }) => {
+        const match = /^(?:ClinVar|CV):(\d+)$/i.exec(id ?? '')?.[1];
+        return match ? [match] : [];
+      })[0] ?? null;
+    const header: VariantHeader = {
+      uuid,
+      title:
+        root.variant?.relatedIdentifier?.find(({ label }) => label !== undefined)?.label ?? null,
+      caid,
+      clinvar_variation_id: clinvar,
+      gene: null,
+      hgnc_id: null,
+      condition: root.condition?.label ?? null,
+      mondo_id: mondo,
+      classification: root.statementOutcome?.label ?? null,
+      moi: null,
+      criteria_met: assessments
+        .filter(({ outcome }) => outcome === 'Met')
+        .map(({ criterion }) => criterion),
+      criteria_not_met: assessments
+        .filter(({ outcome }) => outcome === 'Not Met')
+        .map(({ criterion }) => criterion),
+      vcep: null,
+      guideline_url: root.assertionMethod?.['@id'] ?? null,
+      approval_date: null,
+      published_date: null,
+      retracted: null,
+      report_url: `https://erepo.clinicalgenome.org/evrepo/ui/classification/${uuid}`,
+    };
+    return { header, assessments };
+  } catch (error) {
+    if (error instanceof z.ZodError) return undefined;
+    throw error;
+  }
+}

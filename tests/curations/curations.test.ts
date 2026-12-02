@@ -1,0 +1,912 @@
+/** @fileoverview Publisher download through SQLite and MCP result tests for ClinGen curations. */
+
+import { Buffer } from 'node:buffer';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { type ZodType, z } from 'zod';
+import { getActionability as actionability } from '../../src/mcp-server/tools/definitions/get-actionability.tool.js';
+import { getDosageSensitivityTool as dosage } from '../../src/mcp-server/tools/definitions/get-dosage-sensitivity.tool.js';
+import { getGeneValidityTool as validity } from '../../src/mcp-server/tools/definitions/get-gene-validity.tool.js';
+import { lookupGenes as lookup } from '../../src/mcp-server/tools/definitions/lookup-genes.tool.js';
+import type { SourceId } from '../../src/store/contracts.js';
+import { sourceUrls } from '../../src/store/download-source.js';
+import { closeStore, configureStore, refreshMirror } from '../../src/store/mirror-store.js';
+import { actionabilityCohorts } from '../../src/tracks/actionability/actionability.js';
+import { dosageCohorts } from '../../src/tracks/dosage/dosage.js';
+import { validityCohort } from '../../src/tracks/validity/validity.js';
+import { variantsCohort } from '../../src/tracks/variants/classifications.js';
+import { sourceBodies, validityCsv } from './sources.js';
+
+const cohorts = [validityCohort, ...dosageCohorts, ...actionabilityCohorts, variantsCohort];
+type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
+
+let directory: string;
+let bodies: Partial<Record<SourceId, string>>;
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'clingen-curations-'));
+  bodies = { ...sourceBodies };
+  configureStore(cohorts, {
+    directory,
+    fetch: async (input) => {
+      const url = String(input);
+      const id = (Object.keys(sourceUrls) as SourceId[]).find(
+        (source) => sourceUrls[source] === url,
+      );
+      if (!id) throw new Error(`Unexpected fixture request: ${url}`);
+      const body = bodies[id];
+      return body === undefined ? new Response(null, { status: 404 }) : new Response(body);
+    },
+  });
+});
+
+afterEach(() => {
+  closeStore();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+function textContent(result: ToolResult) {
+  return result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
+}
+
+function success<T>(result: ToolResult, output: ZodType<T>): T {
+  expect(result.isError, textContent(result)).not.toBe(true);
+  expect(JSON.parse(textContent(result))).toEqual(result.structuredContent);
+  return output.parse(result.structuredContent);
+}
+
+function failure(result: ToolResult, code: number, reason: string, hint: string) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { code, data: { reason, recovery: { hint: expect.stringContaining(hint) } } },
+  });
+  expect(textContent(result)).toContain(hint);
+}
+
+async function populate() {
+  const refreshed = await refreshMirror();
+  expect(refreshed.sources.filter((source) => source.failure)).toEqual([]);
+  expect(refreshed.updated).toHaveLength(Object.keys(sourceBodies).length);
+}
+
+describe('gene validity', () => {
+  it('finds historical symbols and literal quoted disease names across keyset pages', async () => {
+    await populate();
+    const filters = {
+      genes: [' oldalpha '],
+      disease: 'Rare "Alpha"',
+      moi: ' ad ',
+      gcep: 'EXAMPLE ALPHA PANEL',
+    };
+    const first = success(
+      await runToolContract(validity, { ...filters, limit: 1 }),
+      validity.output,
+    );
+    expect(first).toMatchObject({
+      total: 2,
+      has_more: true,
+      limit: 1,
+      coverage_complete: true,
+      items: [
+        {
+          assertion_id: 'CGGV:assertion_1',
+          classification: 'Refuted',
+          disease: 'Rare, "Alpha" disorder',
+          sop: null,
+        },
+      ],
+      sources: expect.arrayContaining([
+        expect.objectContaining({
+          id: 'validity',
+          count: 3,
+          status: 'ready',
+          publisher_date: '2025-01-01',
+        }),
+      ]),
+    });
+    const second = success(
+      await runToolContract(validity, { ...filters, limit: 1, cursor: first.next_cursor ?? '' }),
+      validity.output,
+    );
+    expect(second).toMatchObject({
+      total: 2,
+      has_more: false,
+      next_cursor: null,
+      items: [{ assertion_id: 'CGGCIEX:assertion_1', classification: 'Definitive', sop: '8' }],
+    });
+    failure(
+      await runToolContract(validity, { ...filters, moi: 'AR', cursor: first.next_cursor ?? '' }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+  });
+
+  it('clamps oversized pages and distinguishes a filter miss from an empty intersection', async () => {
+    await populate();
+    const missed = success(
+      await runToolContract(validity, { genes: ['ALPHA'], disease: 'mondo:0000002', limit: 501 }),
+      validity.output,
+    );
+    expect(missed).toMatchObject({ items: [], total: 0, limit: 500, next_cursor: null });
+    expect(missed.notices.join(' ')).toMatch(/combination.*clingen_list_reference/);
+    const missingFilter = success(
+      await runToolContract(validity, { genes: ['ALPHA'], disease: 'Nonexistent syndrome' }),
+      validity.output,
+    );
+    expect(missingFilter.notices).toContain('No matches for: disease.');
+  });
+
+  it('returns an empty terminal page when the sort position is already past the end', async () => {
+    await populate();
+    const filters = { genes: ['ALPHA'], limit: 1 };
+    const first = success(await runToolContract(validity, filters), validity.output);
+    const decoded = Buffer.from(z.string().parse(first.next_cursor), 'base64url').toString('utf8');
+    const [version, binding] = z
+      .tuple([z.literal(1), z.string(), z.unknown()])
+      .parse(JSON.parse(decoded));
+    const cursor = Buffer.from(
+      JSON.stringify([version, binding, ['2000-01-01T00:00:00Z', 'CGGV:assertion_9']]),
+    ).toString('base64url');
+    const pastEnd = success(
+      await runToolContract(validity, { ...filters, cursor }),
+      validity.output,
+    );
+    expect(pastEnd).toMatchObject({ total: 2, items: [], has_more: false, next_cursor: null });
+  });
+
+  it('rejects a refresh with the same full report key and keeps the prior snapshot', async () => {
+    await populate();
+    bodies.validity = validityCsv(true);
+    const refresh = await refreshMirror();
+    expect(refresh.status).toBe('partial');
+    expect(refresh.updated).not.toContain('validity');
+    const prior = success(await runToolContract(validity, { genes: ['ALPHA'] }), validity.output);
+    expect(prior.items.map((item) => item.assertion_id)).toEqual([
+      'CGGV:assertion_1',
+      'CGGCIEX:assertion_1',
+    ]);
+    expect(prior.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'validity',
+          count: 3,
+          status: 'stale',
+          failure: 'invalid_snapshot',
+        }),
+      ]),
+    );
+  });
+
+  it('keeps an existing continuation through an unchanged check and invalidates it on publication', async () => {
+    await populate();
+    const filters = { genes: ['ALPHA'], limit: 1 };
+    const first = success(await runToolContract(validity, filters), validity.output);
+    const cursor = z.string().parse(first.next_cursor);
+    expect((await refreshMirror()).updated).toEqual([]);
+    const next = success(await runToolContract(validity, { ...filters, cursor }), validity.output);
+    expect(next.items).toMatchObject([{ assertion_id: 'CGGCIEX:assertion_1' }]);
+
+    bodies.validity = sourceBodies.validity.replace('"Refuted"', '"Disputed"');
+    expect((await refreshMirror()).updated).toContain('validity');
+    failure(
+      await runToolContract(validity, { ...filters, cursor }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+    const restarted = success(await runToolContract(validity, filters), validity.output);
+    expect(restarted.items).toMatchObject([{ classification: 'Disputed' }]);
+  });
+});
+
+describe('dosage sensitivity', () => {
+  it.each([
+    ['ambiguous NCBI ID', 'ALPHA', '20'],
+    ['contradictory NCBI ID', 'ALPHA', '20'],
+    ['ambiguous historical symbol', 'SHARED', '99'],
+  ])('keeps FTP rows with %s separate from web assertions', async (scenario, symbol, ncbi) => {
+    if (scenario === 'ambiguous NCBI ID')
+      bodies.hgnc = sourceBodies.hgnc.replace(
+        'Approved\tOLDALPHA\tSHARED\t10',
+        'Approved\tOLDALPHA\tSHARED\t20',
+      );
+    if (symbol === 'SHARED')
+      bodies.dosage_web = sourceBodies.dosage_web.replace('"ALPHA"', '"SHARED"');
+    const ftp = sourceBodies.dosage_gene_grch38.replaceAll('OLDALPHA\t10', `${symbol}\t${ncbi}`);
+    bodies.dosage_gene_grch38 = ncbi === '20' ? ftp.replace('BETA\t20', 'BETA\t10') : ftp;
+    await populate();
+    const interval = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 100,
+        end: 100,
+      }),
+      dosage.output,
+    );
+    expect(interval.items).toMatchObject([
+      {
+        gene: symbol,
+        hgnc_id: null,
+        ncbi_gene_id: ncbi,
+        assertions: [{ source: 'dosage_gene_grch38' }],
+      },
+    ]);
+    const web = success(await runToolContract(lookup, { genes: ['ALPHA'] }), lookup.output);
+    expect(web.items).toMatchObject([{ dosage: { assertions: [{ source: 'dosage_web' }] } }]);
+  });
+
+  it.each([
+    ['a different NCBI ID', false, false],
+    ['no competing identity', true, false],
+    ['two unmatched NCBI IDs', true, true],
+  ])(
+    'joins an unmapped FTP symbol only with compatible web evidence (%s)',
+    async (_scenario, clearNcbi, secondNcbi) => {
+      if (clearNcbi)
+        bodies.hgnc = sourceBodies.hgnc.replace('SHARED\t10\t610001', 'SHARED\t\t610001');
+      bodies.dosage_web = sourceBodies.dosage_web.replace('"ALPHA"', '"MYSTERY"');
+      const ftp = sourceBodies.dosage_gene_grch38.replaceAll('OLDALPHA\t10', 'MYSTERY\t99');
+      bodies.dosage_gene_grch38 = secondNcbi
+        ? ftp.replace('MYSTERY\t99\tXp22\tchrY', 'MYSTERY\t98\tXp22\tchrY')
+        : ftp;
+      await populate();
+      const result = success(
+        await runToolContract(dosage, {
+          mode: 'interval',
+          assembly: 'GRCh38',
+          chromosome: 'X',
+          start: 100,
+          end: 100,
+        }),
+        dosage.output,
+      );
+      const merged = clearNcbi && !secondNcbi;
+      expect(result.items).toMatchObject([
+        {
+          gene: 'MYSTERY',
+          hgnc_id: merged ? 'HGNC:100' : null,
+          ncbi_gene_id: '99',
+          assertions: merged
+            ? [{ source: 'dosage_web' }, { source: 'dosage_gene_grch38' }]
+            : [{ source: 'dosage_gene_grch38' }],
+        },
+      ]);
+    },
+  );
+
+  it.each([100, 200])(
+    'overlaps the exact inclusive gene boundary %i and returns both PAR loci',
+    async (base) => {
+      await populate();
+      const filters = {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'cHrX',
+        start: base,
+        end: base,
+      } as const;
+      const result = success(
+        await runToolContract(dosage, { ...filters, hi_code: '30', ts_code: '40' }),
+        dosage.output,
+      );
+      expect(result).toMatchObject({
+        total: 1,
+        filters: { chromosome: 'chrX' },
+        items: [
+          {
+            kind: 'gene',
+            hgnc_id: 'HGNC:100',
+            gene: 'OLDALPHA',
+            locations: [
+              { chromosome: 'chrX', start: 100, end: 200 },
+              { chromosome: 'chrY', start: 100, end: 200 },
+            ],
+            hi: {
+              code: '30',
+              canonical_label: 'Associated with an autosomal recessive phenotype',
+              pmids: ['PMID:123'],
+              disease: 'Alpha disorder',
+            },
+            ts: { code: '40', canonical_label: 'Dosage sensitivity unlikely' },
+            assertions: expect.arrayContaining([
+              expect.objectContaining({
+                source: 'dosage_gene_grch38',
+                hi: expect.objectContaining({ code: '30' }),
+                ts: expect.objectContaining({ code: '40' }),
+              }),
+              expect.objectContaining({
+                source: 'dosage_web',
+                hi: expect.objectContaining({ code: '3' }),
+                ts: expect.objectContaining({ code: '0' }),
+              }),
+            ]),
+          },
+        ],
+      });
+    },
+  );
+
+  it('pages across gene and region at the shared boundary and binds the cursor to the assembly', async () => {
+    await populate();
+    const filters = {
+      mode: 'interval',
+      assembly: 'GRCh38',
+      chromosome: 'X',
+      start: 200,
+      end: 200,
+      limit: 1,
+    } as const;
+    const first = success(await runToolContract(dosage, filters), dosage.output);
+    expect(first).toMatchObject({ total: 2, has_more: true, items: [{ kind: 'gene' }] });
+    const second = success(
+      await runToolContract(dosage, { ...filters, cursor: first.next_cursor ?? '' }),
+      dosage.output,
+    );
+    expect(second).toMatchObject({
+      total: 2,
+      has_more: false,
+      next_cursor: null,
+      items: [
+        {
+          kind: 'region',
+          isca_id: 'ISCA-1',
+          hi: { code: null },
+          ts: { code: '-1', raw_score: 'Not yet evaluated' },
+        },
+      ],
+    });
+    failure(
+      await runToolContract(dosage, {
+        ...filters,
+        assembly: 'GRCh37',
+        cursor: first.next_cursor ?? '',
+      }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+    const remapped = success(
+      await runToolContract(dosage, {
+        ...filters,
+        assembly: 'GRCh37',
+        start: 300,
+        end: 300,
+        limit: 999,
+      }),
+      dosage.output,
+    );
+    expect(remapped).toMatchObject({
+      limit: 500,
+      items: [{ locations: [{ chromosome: 'chrX', start: 300, end: 400 }] }],
+    });
+  });
+
+  it('preserves web-only evidence and never combines filters across different assertions', async () => {
+    await populate();
+    const web = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['300'] }),
+      dosage.output,
+    );
+    expect(web).toMatchObject({
+      items: [
+        {
+          gene: 'GAMMA',
+          hgnc_id: 'HGNC:300',
+          locations: null,
+          evaluation_date: '2025-01-03',
+          hi: { code: '40', pmids: null, mondo_id: null },
+          ts: { code: null },
+          assertions: [{ source: 'dosage_web' }],
+        },
+      ],
+    });
+    const cross = success(
+      await runToolContract(dosage, {
+        mode: 'gene',
+        genes: ['OLDALPHA'],
+        hi_code: '3',
+        ts_code: '40',
+      }),
+      dosage.output,
+    );
+    expect(cross.items).toEqual([]);
+    expect(cross.notices.join(' ')).toContain(
+      'do not occur in any single matching source assertion',
+    );
+    const miss = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'Y',
+        start: 201,
+        end: 201,
+      }),
+      dosage.output,
+    );
+    expect(miss).toMatchObject({ total: 0, items: [], coverage_complete: true });
+    expect(miss.notices.join(' ')).toContain('dosage effect remains unknown');
+  });
+});
+
+describe('actionability', () => {
+  it('keeps consensus for a different approved gene as supplemental evidence', async () => {
+    const contradictory = sourceBodies.consensus_adult.replace('OLDALPHA\t610001', 'DELTA\t610001');
+    const supplemental =
+      'AC10\tAdult\t2\tGAMMA\t610003\tSupplemental condition\t600003\tMONDO:0000003\tModerate\tGene-Condition\tPublished\tExpert review complete\tPassed';
+    bodies.consensus_adult = `${contradictory}\n${supplemental}`;
+    await populate();
+    const result = success(
+      await runToolContract(actionability, { curation_id: 'AC10', context: 'adult' }),
+      actionability.output,
+    );
+    expect(result.items[0]?.subjects).toMatchObject([
+      { gene: 'OLDALPHA', hgnc_id: 'HGNC:100', consensus: null, consensus_status: 'unavailable' },
+      { gene: 'BETA', consensus_status: 'unavailable' },
+      {
+        gene: 'DELTA',
+        hgnc_id: null,
+        consensus: 'Strong',
+        consensus_status: 'tsv_only',
+        consensus_release: '2',
+      },
+      { gene: 'GAMMA', hgnc_id: 'HGNC:300', consensus: 'Moderate', consensus_status: 'tsv_only' },
+    ]);
+    const inventory = success(
+      await runToolContract(lookup, { genes: ['ALPHA', 'DELTA', 'GAMMA'] }),
+      lookup.output,
+    );
+    expect(inventory.items).toMatchObject([
+      {
+        actionability: {
+          status: 'curated',
+          pairs: [{ consensus: null }, { consensus: null }, { consensus: 'Assertion Pending' }],
+        },
+      },
+      { actionability: { status: 'not_curated', complete: true } },
+      { actionability: { status: 'not_curated', complete: true } },
+    ]);
+  });
+
+  it.each([
+    ['2025-01-02', 'matched'],
+    ['2025-01-03', 'unavailable'],
+    ['', 'unavailable'],
+  ])('checks unnumbered consensus against matching metadata (%s)', async (stamp, status) => {
+    bodies.actionability_adult = sourceBodies.actionability_adult
+      .replace('"docId":"AC10"', '"docId":"AC10","metadata":{"lastUpdated":"2025-01-02"}')
+      .replace('"number":"2",', '');
+    bodies.consensus_adult = sourceBodies.consensus_adult
+      .replace('release\tgeneOrVariant', 'release\tlastUpdated\tgeneOrVariant')
+      .replace('Adult\t2\tOLDALPHA', `Adult\t\t${stamp}\tALPHA`)
+      .replace('Adult\t1\tBETA', 'Adult\t1\t\tBETA')
+      .replace('Adult\t2\tExample', 'Adult\t2\t\tExample');
+    await populate();
+    const result = success(
+      await runToolContract(actionability, { curation_id: 'AC10', context: 'adult' }),
+      actionability.output,
+    );
+    expect(result.items[0]?.subjects).toMatchObject([
+      {
+        gene: 'OLDALPHA',
+        consensus: status === 'matched' ? 'Strong' : null,
+        consensus_status: status,
+      },
+      { gene: 'BETA', consensus_status: 'unavailable' },
+    ]);
+  });
+
+  it('retains complete pairs and scoring groups, with release- and context-specific consensus', async () => {
+    await populate();
+    const filter = { curation_id: 'AC10', limit: 1 };
+    const first = success(await runToolContract(actionability, filter), actionability.output);
+    expect(first).toMatchObject({
+      total: 2,
+      has_more: true,
+      complete: true,
+      items: [
+        {
+          context: 'adult',
+          curation_id: 'AC10',
+          status: { overall: 'Released' },
+          subjects: [
+            {
+              gene: 'OLDALPHA',
+              hgnc_id: 'HGNC:100',
+              mondo: 'MONDO:0000001',
+              consensus: 'Strong',
+              consensus_status: 'matched',
+              consensus_release: '2',
+              consensus_overall_status: 'Expert review complete',
+            },
+            {
+              gene: 'BETA',
+              hgnc_id: 'HGNC:200',
+              mondo: 'MONDO:0000002',
+              consensus: null,
+              consensus_status: 'unavailable',
+            },
+          ],
+          outcomes: [
+            {
+              label: 'Flat outcome',
+              scoring_groups: [
+                {
+                  label: null,
+                  members: null,
+                  severity: '3A',
+                  interventions: [
+                    {
+                      label: 'Flat intervention',
+                      scoring_groups: [{ label: null, members: null, overall: '10AA' }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              label: 'Grouped outcome',
+              scoring_groups: [
+                {
+                  label: 'Shared group',
+                  members: [{ gene: 'OLDALPHA' }],
+                  interventions: [
+                    {
+                      label: 'Grouped intervention',
+                      scoring_groups: [
+                        { label: 'Shared group', members: [{ gene: 'BETA' }], overall: '10AA' },
+                        { label: 'Second intervention group', members: null, overall: '4D' },
+                      ],
+                    },
+                  ],
+                },
+                { label: 'Second outcome group', likelihood: '0A', interventions: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const second = success(
+      await runToolContract(actionability, { ...filter, cursor: first.next_cursor }),
+      actionability.output,
+    );
+    expect(second).toMatchObject({
+      total: 2,
+      has_more: false,
+      next_cursor: null,
+      items: [
+        {
+          context: 'pediatric',
+          curation_id: 'AC10',
+          subjects: [{ consensus_status: 'matched', consensus: 'Assertion Pending' }],
+        },
+      ],
+    });
+    failure(
+      await runToolContract(actionability, {
+        ...filter,
+        context: 'adult',
+        cursor: first.next_cursor,
+      }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without the cursor',
+    );
+  });
+
+  it('matches a condition on the selected gene pair and keeps variant and early rule-out curations', async () => {
+    await populate();
+    const pair = success(
+      await runToolContract(actionability, {
+        gene: 'ALPHA',
+        condition: 'omim:600001',
+        context: 'adult',
+        limit: 101,
+      }),
+      actionability.output,
+    );
+    expect(pair).toMatchObject({ total: 1, limit: 100, items: [{ curation_id: 'AC10' }] });
+    expect(pair.items[0]?.subjects).toHaveLength(2);
+    const cross = success(
+      await runToolContract(actionability, {
+        gene: 'ALPHA',
+        condition: 'Beta syndrome',
+        context: 'adult',
+      }),
+      actionability.output,
+    );
+    expect(cross).toMatchObject({ items: [], total: 0, next_cursor: null });
+    expect(cross.notices.join(' ')).toContain('include retracted');
+    const variant = success(
+      await runToolContract(actionability, { curation_id: 'AC12' }),
+      actionability.output,
+    );
+    expect(variant.items).toMatchObject([
+      {
+        subjects: [
+          {
+            kind: 'variant',
+            gene: null,
+            variant_id: 'example-variant',
+            description: 'Source description',
+            descriptors: ['Example variant one', 'Example variant two'],
+            consensus: 'Variant consensus',
+            consensus_status: 'matched',
+          },
+        ],
+      },
+    ]);
+    const early = success(
+      await runToolContract(actionability, { condition: 'early disorder' }),
+      actionability.output,
+    );
+    expect(early.items).toMatchObject([
+      {
+        curation_id: 'AC13',
+        title: 'Early rule out disorder',
+        status: { overall: 'Early Rule-out', stg1: 'Insufficient evidence' },
+        subjects: [],
+        outcomes: [],
+      },
+    ]);
+  });
+
+  it('omits retractions by default and exposes partial results when one context is unavailable', async () => {
+    delete bodies.actionability_pediatric;
+    await refreshMirror();
+    const hidden = success(
+      await runToolContract(actionability, { curation_id: 'AC11' }),
+      actionability.output,
+    );
+    expect(hidden).toMatchObject({ total: 0, complete: false, items: [] });
+    const shown = success(
+      await runToolContract(actionability, { curation_id: 'AC11', include_retracted: true }),
+      actionability.output,
+    );
+    expect(shown).toMatchObject({ total: 1, complete: false, items: [{ retracted: true }] });
+    expect(shown.notices.join(' ')).toMatch(/partial.*coverage|coverage.*partial/i);
+    expect(shown.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'actionability_pediatric', status: 'unavailable' }),
+      ]),
+    );
+  });
+});
+
+describe('cross-track gene inventory', () => {
+  it('keeps input order, aliases, ambiguity, negative findings, retractions and variant counts', async () => {
+    await populate();
+    const result = success(
+      await runToolContract(lookup, {
+        genes: ['OLDALPHA', 'SHARED', 'UNKNOWN', 'HGNC:100', 'DELTA', 'OLDALPHA'],
+      }),
+      lookup.output,
+    );
+    expect(result.items).toMatchObject([
+      {
+        input: 'OLDALPHA',
+        found: true,
+        hgnc_id: 'HGNC:100',
+        symbol: 'ALPHA',
+        validity: {
+          status: 'curated',
+          assertions: [{ classification: 'Refuted' }, { classification: 'Definitive' }],
+        },
+        dosage: {
+          status: 'curated',
+          assertions: expect.arrayContaining([
+            expect.objectContaining({
+              ts: { code: '40', canonical_label: 'Dosage sensitivity unlikely' },
+            }),
+          ]),
+        },
+        actionability: {
+          status: 'curated',
+          pairs: [
+            { context: 'adult', curation_id: 'AC10', consensus: 'Strong', retracted: false },
+            { context: 'adult', curation_id: 'AC11', retracted: true },
+            { context: 'pediatric', curation_id: 'AC10', consensus: 'Assertion Pending' },
+          ],
+        },
+        variants: {
+          status: 'curated',
+          counts: {
+            total: 2,
+            by_classification: [
+              { classification: 'Benign', count: 1 },
+              { classification: 'Pathogenic', count: 1 },
+            ],
+            by_vcep: [{ vcep: 'Example VCEP', count: 2 }],
+          },
+        },
+      },
+      {
+        input: 'SHARED',
+        found: false,
+        reason: 'ambiguous_symbol',
+        candidates: ['HGNC:100', 'HGNC:200'],
+        hint: expect.stringContaining('HGNC ID'),
+      },
+      { input: 'UNKNOWN', found: false, reason: 'unknown_gene', candidates: [] },
+      { input: 'HGNC:100', hgnc_id: 'HGNC:100' },
+      {
+        input: 'DELTA',
+        found: true,
+        validity: { status: 'not_curated' },
+        dosage: { status: 'not_curated' },
+        actionability: { status: 'not_curated' },
+        variants: { status: 'not_curated', counts: { total: 0 } },
+      },
+      { input: 'OLDALPHA', hgnc_id: 'HGNC:100' },
+    ]);
+    expect(result.items[5]).toEqual(result.items[0]);
+  });
+
+  it('defers the untouched tail of the 50-item batch', async () => {
+    await populate();
+    const result = success(
+      await runToolContract(lookup, {
+        genes: [...Array.from({ length: 50 }, () => 'DELTA'), 'ALPHA', '300'],
+      }),
+      lookup.output,
+    );
+    expect(result.items).toHaveLength(50);
+    expect(result.items.every((item) => item.input === 'DELTA')).toBe(true);
+    expect(result.deferred).toEqual(['ALPHA', '300']);
+  });
+
+  it('marks missing-track misses unavailable and keeps positive findings with incomplete coverage', async () => {
+    delete bodies.dosage_web;
+    delete bodies.actionability_pediatric;
+    delete bodies.classifications;
+    await refreshMirror();
+    const result = success(
+      await runToolContract(lookup, { genes: ['ALPHA', 'DELTA'] }),
+      lookup.output,
+    );
+    expect(result.items).toMatchObject([
+      {
+        found: true,
+        dosage: { status: 'curated', complete: false },
+        actionability: { status: 'curated', complete: false },
+        variants: { status: 'unavailable', complete: false, counts: null },
+      },
+      {
+        found: true,
+        validity: { status: 'not_curated', complete: true },
+        dosage: { status: 'unavailable', complete: false },
+        actionability: { status: 'unavailable', complete: false },
+        variants: { status: 'unavailable', complete: false, counts: null },
+      },
+    ]);
+  });
+
+  it('keeps membership complete when only Actionability consensus enrichment is missing', async () => {
+    delete bodies.consensus_pediatric;
+    await refreshMirror();
+    const result = success(
+      await runToolContract(lookup, { genes: ['ALPHA', 'DELTA'] }),
+      lookup.output,
+    );
+    expect(result.items).toMatchObject([
+      {
+        found: true,
+        actionability: {
+          status: 'curated',
+          complete: true,
+          pairs: expect.arrayContaining([
+            expect.objectContaining({ context: 'pediatric', curation_id: 'AC10', consensus: null }),
+          ]),
+        },
+      },
+      { found: true, actionability: { status: 'not_curated', complete: true } },
+    ]);
+  });
+});
+
+describe('curation tool recovery', () => {
+  it('rejects unrecognized selectors before executing Actionability and inventory reads', async () => {
+    await populate();
+    const searchInput = { gene: 'ALPHA', extra: 'unexpected' };
+    const inventoryInput = { genes: ['ALPHA'], extra: 'unexpected' };
+    const search = await runToolContract(actionability, searchInput);
+    const inventory = await runToolContract(lookup, inventoryInput);
+    for (const result of [search, inventory]) {
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: JsonRpcErrorCode.InvalidParams } },
+      });
+      expect(textContent(result)).toContain('extra');
+    }
+  });
+
+  it('exposes the declared selector and cursor recovery hints', async () => {
+    await populate();
+    failure(
+      await runToolContract(validity, { disease: 'MONDO:1' }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'clingen_list_reference',
+    );
+    failure(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 2,
+        end: 1,
+      }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'clingen_list_reference',
+    );
+    failure(
+      await runToolContract(actionability, { curation_id: 'wrong' }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'AC curation identifier',
+    );
+    failure(
+      await runToolContract(validity, { genes: ['ALPHA'], cursor: 'broken' }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+    const invalid = await runToolContract(lookup, { genes: [] });
+    expect(invalid).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.InvalidParams } },
+    });
+    expect(textContent(invalid)).toContain('genes');
+  });
+
+  it('distinguishes a cold mirror from an available zero-count search', async () => {
+    failure(
+      await runToolContract(validity, { genes: ['ALPHA'] }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'mirror_unavailable',
+      'clingen_list_reference',
+    );
+    failure(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'mirror_unavailable',
+      'clingen_list_reference',
+    );
+    failure(
+      await runToolContract(actionability, { gene: 'ALPHA' }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'mirror_unavailable',
+      'clingen_list_reference',
+    );
+    failure(
+      await runToolContract(lookup, { genes: ['ALPHA'] }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'mirror_unavailable',
+      'clingen_list_reference',
+    );
+  });
+
+  it('returns database recovery when SQLite cannot open its configured database', async () => {
+    mkdirSync(join(directory, 'mirror.sqlite'));
+    failure(
+      await runToolContract(validity, { genes: ['ALPHA'] }),
+      JsonRpcErrorCode.DatabaseError,
+      'mirror_database',
+      'mirror verification command',
+    );
+    failure(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      JsonRpcErrorCode.DatabaseError,
+      'mirror_database',
+      'mirror verification command',
+    );
+  });
+});

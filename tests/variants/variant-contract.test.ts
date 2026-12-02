@@ -1,0 +1,809 @@
+/**
+ * @fileoverview Variant contracts against a real mirror with synthetic ClinGen responses.
+ * @module tests/variants/variant-contract.test
+ */
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getVariantClassifications } from '@/mcp-server/tools/definitions/get-variant-classifications.tool.js';
+import { searchVariantClassifications } from '@/mcp-server/tools/definitions/search-variant-classifications.tool.js';
+import { closeStore, configureStore, refreshMirror } from '@/store/mirror-store.js';
+import { variantsCohort } from '@/tracks/variants/classifications.js';
+
+const search = searchVariantClassifications;
+const detail = getVariantClassifications;
+const first = '12345678-abcd-4000-8000-000000000001';
+const second = '12345678-abcd-4000-8000-000000000002';
+const third = '12345678-abcd-4000-8000-000000000003';
+const fourth = '12345678-abcd-4000-8000-000000000004';
+const fifth = '12345678-abcd-4000-8000-000000000005';
+const exactHgvs = 'NM_012345.2:c.12A>G';
+const alternateHgvs = 'NC_012345.1:g.456A>G';
+const registryHgvs = 'NM_012345.1:c.12-2A>G';
+const report = 'https://erepo.clinicalgenome.org/evrepo/ui/classification/';
+const guideline = 'https://cspec.genome.network/cspec/ui/svi/doc/GN123';
+const summary = 'Two observations support the assertion.\nPanel note: "reviewed".';
+const baseColumns = [
+  'Variation',
+  'ClinVar Variation Id',
+  'Allele Registry Id',
+  'HGVS Expressions',
+  'HGNC Gene Symbol',
+  'Disease',
+  'Mondo Id',
+  'Mode of Inheritance',
+  'Assertion',
+  'Applied Evidence Codes (Met)',
+  'Applied Evidence Codes (Not Met)',
+  'Summary of interpretation',
+  'PubMed Articles',
+  'Expert Panel',
+  'Guideline',
+  'Approval Date',
+  'Published Date',
+  'Retracted',
+  'Evidence Repo Link',
+  'Uuid',
+];
+const tsv = (rows: string[][]) =>
+  rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join('\t')).join('\n');
+const mirrorBody = (interpretation = summary) =>
+  tsv([
+    baseColumns,
+    [
+      'Transcript allele',
+      '12345',
+      'CA123',
+      `${exactHgvs},${alternateHgvs}`,
+      'OLDGENE',
+      'Example cardiac disorder',
+      'MONDO:0001234',
+      'Autosomal dominant',
+      'Pathogenic',
+      'PS3_Strong,PP1',
+      'BS1',
+      interpretation,
+      '12345678,23456789',
+      'Example Cardiac VCEP',
+      guideline,
+      '2025-01-01',
+      '2025-02-01',
+      'false',
+      report + first,
+      first,
+    ],
+    [
+      '',
+      '12345',
+      'CA123',
+      exactHgvs,
+      'NEWGENE',
+      'Example cardiac disorder',
+      'MONDO:0001234',
+      'Autosomal dominant',
+      'Likely Pathogenic',
+      '',
+      '',
+      '',
+      '',
+      'Example Cardiac VCEP',
+      '',
+      '',
+      '2025-02-01',
+      '',
+      report + second,
+      second,
+    ],
+    [
+      'Earlier assertion',
+      '12345',
+      'CA123',
+      exactHgvs,
+      'NEWGENE',
+      'Example cardiac disorder',
+      'MONDO:0001234',
+      '',
+      'Pathogenic',
+      'PS3',
+      '',
+      '',
+      '',
+      'Example Cardiac VCEP',
+      '',
+      '',
+      '2024-02-01',
+      'true',
+      report + third,
+      third,
+    ],
+  ]);
+
+let directory: string;
+let classifications: string;
+let liveTime = Date.now();
+const live = vi.fn<typeof fetch>();
+const download: typeof fetch = async (input) => {
+  switch (String(input)) {
+    case 'https://erepo.clinicalgenome.org/evrepo/api/summary/classifications/download?type=csv':
+      return new Response(classifications);
+    case 'https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt':
+      return new Response(
+        'hgnc_id\tsymbol\tstatus\tprev_symbol\talias_symbol\tentrez_id\tomim_id\nHGNC:12345\tNEWGENE\tApproved\tOLDGENE\tALTGENE|SHARED\t123\t123456\nHGNC:23456\tOTHERGENE\tApproved\t\tSHARED\t\t\n',
+      );
+    default:
+      throw new Error(`Unexpected mirror request ${input}`);
+  }
+};
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'clingen-variants-'));
+  classifications = mirrorBody();
+  configureStore([variantsCohort], { directory, fetch: download });
+  live.mockReset().mockImplementation(async (input) => {
+    throw new Error(`Unexpected live request ${input}`);
+  });
+  vi.stubGlobal('fetch', live);
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  closeStore();
+  await rm(directory, { recursive: true, force: true });
+});
+
+async function seed() {
+  expect((await refreshMirror()).updated).toEqual(['classifications', 'hgnc']);
+}
+
+function useLiveClock() {
+  // Move past the previous test's retry budget before reusing the shared pacers.
+  liveTime += 60_000;
+  vi.useFakeTimers({ now: liveTime });
+}
+
+function onlyText(result: Awaited<ReturnType<typeof runToolContract>>) {
+  expect(result.content).toHaveLength(1);
+  const block = result.content[0];
+  if (block?.type !== 'text') throw new Error('Expected a text result');
+  return block.text;
+}
+
+async function searchResult(input: Record<string, unknown>) {
+  const result = await runToolContract(search, input);
+  expect(result.isError).not.toBe(true);
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  return search.output.parse(result.structuredContent);
+}
+
+function requireCursor(value: string | null) {
+  if (value === null) throw new Error('Expected another results page');
+  return value;
+}
+
+function expectError(
+  result: Awaited<ReturnType<typeof runToolContract>>,
+  code: JsonRpcErrorCode,
+  reason: string,
+  recovery: string,
+) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { code, data: { reason, recovery: { hint: expect.stringContaining(recovery) } } },
+  });
+  expect(onlyText(result)).toContain(recovery);
+}
+
+it('projects selected TSV fields while preserving complete headers and HGNC evidence', async () => {
+  await seed();
+  const result = await searchResult({
+    gene: 'altgene',
+    condition: 'cardiac disorder',
+    classification: 'pathogenic',
+    clinvar_variation_id: '12345',
+    caid: 'ca123',
+    criterion_met: 'ps3_strong',
+    criterion_not_met: 'bs1',
+    vcep: 'example cardiac vcep',
+    fields: ['pmids', 'hgvs', 'interpretation_summary'],
+  });
+  expect(result.items).toEqual([
+    {
+      uuid: first,
+      title: 'Transcript allele',
+      caid: 'CA123',
+      clinvar_variation_id: '12345',
+      gene: 'OLDGENE',
+      hgnc_id: 'HGNC:12345',
+      condition: 'Example cardiac disorder',
+      mondo_id: 'MONDO:0001234',
+      moi: 'Autosomal dominant',
+      classification: 'Pathogenic',
+      criteria_met: ['PS3_Strong', 'PP1'],
+      criteria_not_met: ['BS1'],
+      vcep: 'Example Cardiac VCEP',
+      guideline_url: guideline,
+      approval_date: '2025-01-01',
+      published_date: '2025-02-01',
+      retracted: false,
+      report_url: report + first,
+      hgvs: [exactHgvs, alternateHgvs],
+      interpretation_summary: summary,
+      pmids: ['PMID:12345678', 'PMID:23456789'],
+    },
+  ]);
+  expect(result).toMatchObject({
+    coverage: { gene_count: 2, complete: true },
+    sources: [
+      { id: 'classifications', count: 3 },
+      { id: 'hgnc', count: 2 },
+    ],
+    follow_up: expect.stringContaining('clingen_get_variant_classifications'),
+  });
+  const sparse = await searchResult({ classification: 'Likely Pathogenic', gene: '' });
+  expect(sparse.items[0]).toMatchObject({ uuid: second, title: null, retracted: null });
+  expect(sparse.items[0]).not.toHaveProperty('hgvs');
+  expect(sparse.items[0]).not.toHaveProperty('interpretation_summary');
+  expect(sparse.items[0]).not.toHaveProperty('pmids');
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('pages all exact HGVS matches by date and UUID, then excludes only explicit retractions', async () => {
+  await seed();
+  const input = { hgvs: exactHgvs, condition: 'mondo:0001234', limit: 1 };
+  const page1 = await searchResult(input);
+  expect(page1).toMatchObject({
+    total: 3,
+    has_more: true,
+    resolution: { resolved_via: 'mirror_hgvs' },
+  });
+  expect(page1.items.map(({ uuid }) => uuid)).toEqual([first]);
+  const page2 = await searchResult({ ...input, cursor: page1.next_cursor });
+  expect(page2.items.map(({ uuid }) => uuid)).toEqual([second]);
+  const page3 = await searchResult({ ...input, cursor: page2.next_cursor });
+  expect(page3).toMatchObject({ total: 3, has_more: false, next_cursor: null });
+  expect(page3.items.map(({ uuid, retracted }) => [uuid, retracted])).toEqual([[third, true]]);
+  // Keep the valid binding and set the key to the final row to exercise an exhausted read.
+  const position: unknown = JSON.parse(
+    Buffer.from(requireCursor(page2.next_cursor), 'base64url').toString('utf8'),
+  );
+  if (!Array.isArray(position)) throw new Error('Expected a keyset position');
+  const beyond = Buffer.from(
+    JSON.stringify([position[0], position[1], ['2024-02-01', third]]),
+  ).toString('base64url');
+  expect(await searchResult({ ...input, cursor: beyond })).toMatchObject({
+    items: [],
+    total: 3,
+    has_more: false,
+    next_cursor: null,
+  });
+  const capped = await searchResult({ ...input, limit: 501, exclude_retracted: true });
+  expect(capped).toMatchObject({
+    total: 2,
+    limit: 500,
+    has_more: false,
+    notices: [expect.stringContaining('500')],
+  });
+  expect(capped.items.map(({ uuid, retracted }) => [uuid, retracted])).toEqual([
+    [first, false],
+    [second, null],
+  ]);
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('reports an upstream timeout as unavailable evidence with and without a mirror header', async () => {
+  await seed();
+  useLiveClock();
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('Fixture deadline', 'TimeoutError')), ms);
+    return controller.signal;
+  });
+  live.mockImplementation(async (_input, init) => {
+    const signal = init?.signal;
+    if (!signal) throw new Error('Expected a fetch deadline');
+    signal.throwIfAborted();
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const pending = runToolContract(detail, { uuids: [first, fourth] });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.isError).not.toBe(true);
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items).toMatchObject([
+    { uuid: first, found: true, criteria_source: 'unavailable', reason: 'upstream_timeout' },
+    {
+      uuid: fourth,
+      status: 'unavailable',
+      reason: 'upstream_timeout',
+      guidance: expect.stringContaining('Retry the UUID'),
+    },
+  ]);
+});
+
+it('paginates a result above the 500-row cap without losing the final row', async () => {
+  const rows = Array.from({ length: 498 }, (_, offset) => {
+    const uuid = `12345678-abcd-4000-8001-${String(offset).padStart(12, '0')}`;
+    return [
+      '',
+      '12345',
+      'CA123',
+      '',
+      'NEWGENE',
+      'Example cardiac disorder',
+      'MONDO:0001234',
+      '',
+      'Pathogenic',
+      '',
+      '',
+      '',
+      '',
+      'Example Cardiac VCEP',
+      '',
+      '',
+      '2025-02-01',
+      '',
+      report + uuid,
+      uuid,
+    ];
+  });
+  classifications = `${mirrorBody()}\n${tsv(rows)}`;
+  expect((await refreshMirror()).updated).toEqual(['classifications', 'hgnc']);
+  const query = { caid: 'CA123', limit: 501 };
+  const page = await searchResult(query);
+  expect(page).toMatchObject({ total: 501, limit: 500, has_more: true });
+  expect(page.items).toHaveLength(500);
+  expect(page.items.at(-1)?.uuid).toBe('12345678-abcd-4000-8001-000000000497');
+  const end = await searchResult({ ...query, cursor: requireCursor(page.next_cursor) });
+  expect(end).toMatchObject({ total: 501, has_more: false, next_cursor: null });
+  expect(end.items.map(({ uuid }) => uuid)).toEqual([third]);
+});
+
+it('propagates caller cancellation instead of returning partial evidence', async () => {
+  await seed();
+  useLiveClock();
+  const caller = new AbortController();
+  live.mockImplementation(async (_input, init) => {
+    caller.abort();
+    init?.signal?.throwIfAborted();
+    throw new Error('Expected cancellation to reach the fetch signal');
+  });
+  const pending = runToolContract(
+    detail,
+    { uuids: [first, second, third] },
+    {
+      context: { signal: caller.signal },
+    },
+  );
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  expect(onlyText(result)).toMatch(/cancel|abort/i);
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
+it('distinguishes empty scopes from an empty filter intersection without live fallback', async () => {
+  await seed();
+  const empty = await searchResult({ gene: 'OTHERGENE', hgvs: exactHgvs });
+  expect(empty).toMatchObject({
+    items: [],
+    total: 0,
+    next_cursor: null,
+    has_more: false,
+    empty_filters: ['gene'],
+    notices: [
+      expect.stringContaining('no classifications for the selected gene'),
+      expect.stringContaining('gene'),
+      expect.stringContaining('CAid'),
+    ],
+  });
+  const intersection = await searchResult({
+    hgvs: exactHgvs,
+    criterion_met: 'PS3',
+    exclude_retracted: true,
+  });
+  expect(intersection).toMatchObject({
+    items: [],
+    total: 0,
+    empty_filters: [],
+    notices: [
+      expect.stringContaining('no matches in combination'),
+      expect.stringContaining('CAid'),
+    ],
+  });
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('rejects an ambiguous variant gene alias with candidates before trying live HGVS resolution', async () => {
+  await seed();
+  for (const hgvs of [exactHgvs, registryHgvs]) {
+    const result = await runToolContract(search, { gene: 'shared', hgvs });
+    expectError(
+      result,
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'Retry with an HGNC ID',
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { candidates: ['HGNC:12345', 'HGNC:23456'] } },
+    });
+    expect(onlyText(result)).toContain('HGNC:12345, HGNC:23456');
+  }
+  const resolved = await searchResult({ gene: 'HGNC:12345', hgvs: exactHgvs });
+  expect(resolved.total).toBe(3);
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('uses an exact published gene symbol when HGNC has no match', async () => {
+  classifications = mirrorBody().replace('"OLDGENE"', '"SOURCEGENE"');
+  await seed();
+  const result = await searchResult({ gene: 'sourcegene' });
+  expect(result).toMatchObject({
+    total: 1,
+    items: [{ uuid: first, gene: 'SOURCEGENE', hgnc_id: null }],
+  });
+});
+
+it('binds a continuation to its filters and snapshot while accepting unchanged refreshes', async () => {
+  await seed();
+  const query = { hgvs: exactHgvs, limit: 1 };
+  const cursor = requireCursor((await searchResult(query)).next_cursor);
+  expectError(
+    await runToolContract(search, { ...query, fields: ['pmids'], cursor }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+  expectError(
+    await runToolContract(search, { ...query, cursor: 'malformed' }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+  expect((await refreshMirror()).updated).toEqual([]);
+  expect((await searchResult({ ...query, cursor })).items[0]?.uuid).toBe(second);
+  classifications = mirrorBody('Updated source summary.');
+  expect((await refreshMirror()).updated).toEqual(['classifications']);
+  expectError(
+    await runToolContract(search, { ...query, cursor }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+});
+
+it('resolves an exact index miss via the Registry, encodes HGVS and rechecks the mapping on continuation', async () => {
+  await seed();
+  useLiveClock();
+  live
+    .mockResolvedValueOnce(Response.json({ '@id': 'http://reg.genome.network/allele/CA123' }))
+    .mockResolvedValueOnce(Response.json({ '@id': 'http://reg.genome.network/allele/CA456' }));
+  const query = { hgvs: registryHgvs, caid: 'CA123', limit: 1 };
+  const page = await searchResult(query);
+  expect(page).toMatchObject({
+    total: 3,
+    resolution: { resolved_via: 'allele_registry', caid: 'CA123' },
+  });
+  expect(page.items[0]?.uuid).toBe(first);
+  expect(live).toHaveBeenCalledWith(
+    new URL('https://reg.clinicalgenome.org/allele?hgvs=NM_012345.1%3Ac.12-2A%3EG'),
+    expect.objectContaining({ redirect: 'error' }),
+  );
+  const continuation = runToolContract(search, {
+    ...query,
+    cursor: requireCursor(page.next_cursor),
+  });
+  await vi.runAllTimersAsync();
+  expectError(
+    await continuation,
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+  expect(live).toHaveBeenCalledTimes(2);
+});
+
+it('distinguishes a confirmed Registry miss from an unavailable resolution', async () => {
+  await seed();
+  useLiveClock();
+  live
+    .mockResolvedValueOnce(Response.json({ '@id': '_:CA' }))
+    .mockResolvedValueOnce(Response.json({ '@id': '_:CA', errorType: 'InternalServerError' }));
+  const query = { hgvs: registryHgvs };
+  const result = searchResult(query);
+  await vi.runAllTimersAsync();
+  expect(await result).toMatchObject({
+    items: [],
+    empty_filters: ['hgvs'],
+    resolution: { resolved_via: 'unresolved' },
+  });
+  const failed = runToolContract(search, query);
+  await vi.runAllTimersAsync();
+  expectError(
+    await failed,
+    JsonRpcErrorCode.ServiceUnavailable,
+    'allele_resolution_unavailable',
+    'ClinVar Variation ID',
+  );
+});
+
+it('reports invalid inputs and an uninitialized mirror as recoverable tool errors', async () => {
+  for (const input of [
+    { gene: '' },
+    { caid: 'a1' },
+    { hgvs: 'invalid' },
+    { gene: 'NEWGENE', limit: 0 },
+  ]) {
+    expectError(
+      await runToolContract(search, input),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'clingen_list_reference',
+    );
+  }
+  for (const uuids of [[], ['invalid']]) {
+    expectError(
+      await runToolContract(detail, { uuids }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'clingen_search_variant_classifications',
+    );
+  }
+  expectError(
+    await runToolContract(search, { gene: 'NEWGENE' }),
+    JsonRpcErrorCode.ServiceUnavailable,
+    'mirror_unavailable',
+    'clingen_list_reference',
+  );
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('gives both tools the mirror database recovery when the configured path cannot be opened', async () => {
+  const file = join(directory, 'file');
+  await writeFile(file, '');
+  configureStore([variantsCohort], { directory: file, fetch: download });
+  expectError(
+    await runToolContract(search, { gene: 'NEWGENE' }),
+    JsonRpcErrorCode.DatabaseError,
+    'mirror_database',
+    'mirror verification command',
+  );
+  expectError(
+    await runToolContract(detail, { uuids: [first] }),
+    JsonRpcErrorCode.DatabaseError,
+    'mirror_database',
+    'mirror verification command',
+  );
+});
+
+const document = (uuid: string, evidenceLine: unknown[] = []) => ({
+  type: 'VariantPathogenicityInterpretation',
+  uuid,
+  evidenceLine,
+  condition: { id: 'MONDO:0001234', label: 'Live condition' },
+  variant: { id: 'CAR:CA777', relatedIdentifier: [{ id: 'ClinVar:777', label: 'Live title' }] },
+  statementOutcome: { label: 'Likely Pathogenic' },
+  assertionMethod: { '@id': guideline },
+});
+
+it('attributes nested evidence, preserves input order, deduplicates UUIDs and defers entries above the budget', async () => {
+  await seed();
+  useLiveClock();
+  const assessments = document(first, [
+    {
+      evidenceItem: [
+        {
+          type: 'EvidenceGroup',
+          evidenceLine: [
+            {
+              evidenceItem: [
+                {
+                  id: 'assessment-a',
+                  type: 'CriterionAssessment',
+                  criterion: { label: 'PS3_Strong', defaultStrength: { label: 'Strong' } },
+                  strength: { label: 'Moderate' },
+                  statementOutcome: { label: 'Met' },
+                  contribution: [{ contributionDate: { date: '2025-01-01' } }],
+                  evidenceLine: [
+                    {
+                      evidenceItem: [
+                        {
+                          '@id': 'observation-a',
+                          type: 'FunctionalEvidence',
+                          contribution: [
+                            {
+                              comments: ['Observed effect.', 'Repeated independently.'],
+                              contributionDate: { date: '2025-01-02' },
+                            },
+                          ],
+                          evidenceLine: [
+                            {
+                              evidenceItem: [
+                                {
+                                  type: 'SupportingObservation',
+                                  contribution: [{ comments: 'Nested annotation.' }],
+                                },
+                              ],
+                            },
+                          ],
+                        },
+                        {
+                          id: 'observation-b',
+                          type: 'FunctionalEvidence',
+                          contribution: [{ contributionDate: { date: '2025-01-03' } }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  id: 'assessment-b',
+                  type: 'CriterionAssessment',
+                  criterion: { label: 'BS1' },
+                  statementOutcome: { label: 'Not Met' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+  live.mockImplementation(async (input) => {
+    if (String(input).endsWith(`/${first}`)) return Response.json(assessments);
+    if (String(input).endsWith(`/${fourth}`)) return Response.json(document(fourth));
+    throw new Error(`Unexpected evidence request ${input}`);
+  });
+  const uppercase = `  ${first.toUpperCase()}  `;
+  const uuids = [fourth, uppercase, ...Array<string>(8).fill(first), 'deferred'];
+  const pending = runToolContract(detail, { uuids });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.isError).not.toBe(true);
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  const { items, deferred } = detail.output.parse(result.structuredContent);
+  expect(deferred).toEqual(['deferred']);
+  expect(items.map(({ uuid, input }) => [uuid, input])).toEqual([
+    [fourth, fourth],
+    [first, uppercase],
+    ...Array(8).fill([first, first]),
+  ]);
+  expect(items[0]).toMatchObject({
+    found: true,
+    criteria_source: 'live',
+    header_source: 'live',
+    assessments: [],
+    header: {
+      uuid: fourth,
+      caid: 'CA777',
+      clinvar_variation_id: '777',
+      condition: 'Live condition',
+      title: 'Live title',
+      retracted: null,
+    },
+  });
+  expect(items[1]).toMatchObject({
+    found: true,
+    criteria_source: 'live',
+    header_source: 'mirror',
+    header: { caid: 'CA123', title: 'Transcript allele', interpretation_summary: summary },
+    assessments: [
+      {
+        assessment_id: 'assessment-a',
+        criterion: 'PS3_Strong',
+        default_strength: 'Strong',
+        strength: 'Moderate',
+        outcome: 'Met',
+        contribution_dates: [
+          {
+            evidence_item_id: 'assessment-a',
+            evidence_item_type: 'CriterionAssessment',
+            date: '2025-01-01',
+          },
+          {
+            evidence_item_id: 'observation-a',
+            evidence_item_type: 'FunctionalEvidence',
+            date: '2025-01-02',
+          },
+          {
+            evidence_item_id: 'observation-b',
+            evidence_item_type: 'FunctionalEvidence',
+            date: '2025-01-03',
+          },
+        ],
+        comments: [
+          {
+            evidence_item_id: 'observation-a',
+            evidence_item_type: 'FunctionalEvidence',
+            comment: 'Observed effect.',
+          },
+          {
+            evidence_item_id: 'observation-a',
+            evidence_item_type: 'FunctionalEvidence',
+            comment: 'Repeated independently.',
+          },
+          {
+            evidence_item_id: null,
+            evidence_item_type: 'SupportingObservation',
+            comment: 'Nested annotation.',
+          },
+        ],
+      },
+      {
+        assessment_id: 'assessment-b',
+        criterion: 'BS1',
+        outcome: 'Not Met',
+        contribution_dates: [],
+        comments: [],
+      },
+    ],
+  });
+  expect(live).toHaveBeenCalledTimes(2);
+});
+
+it('keeps mirrored data through live failures and distinguishes a 404 from unavailable evidence', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async (input) => {
+    const uuid = new URL(String(input)).pathname.split('/').at(-1);
+    switch (uuid) {
+      case first:
+      case fourth:
+        return new Response(null, { status: 404 });
+      case second:
+        return Response.json(
+          document(second, [{ evidenceItem: [{ type: 'CriterionAssessment', id: 'incomplete' }] }]),
+        );
+      case third:
+        return Response.json(document(second));
+      case fifth:
+        return new Response(null, { status: 403 });
+      default:
+        throw new Error(`Unexpected evidence request ${input}`);
+    }
+  });
+  const pending = runToolContract(detail, { uuids: [first, second, third, fourth, fifth] });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.isError).not.toBe(true);
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items).toMatchObject([
+    {
+      uuid: first,
+      found: true,
+      criteria_source: 'unavailable',
+      header_source: 'mirror',
+      reason: 'not_found_upstream',
+      header: { interpretation_summary: summary },
+    },
+    { uuid: second, found: true, criteria_source: 'unavailable', reason: 'invalid_response' },
+    {
+      uuid: third,
+      found: true,
+      criteria_source: 'unavailable',
+      reason: 'invalid_response',
+      header: { retracted: true },
+    },
+    {
+      uuid: fourth,
+      found: false,
+      reason: 'not_found_upstream',
+      guidance: expect.stringContaining('clingen_search_variant_classifications'),
+    },
+    {
+      uuid: fifth,
+      status: 'unavailable',
+      reason: 'upstream_unavailable',
+      guidance: expect.stringContaining('clingen_search_variant_classifications'),
+    },
+  ]);
+});

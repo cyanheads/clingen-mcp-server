@@ -1,0 +1,217 @@
+/** @fileoverview Search published ClinGen gene–disease validity assertions. */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import {
+  JsonRpcErrorCode,
+  serviceUnavailable,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
+import {
+  ftsTokens,
+  metadataShape,
+  optionalText,
+  pageWindow,
+  sourceMeta,
+} from '../../../shared/query.js';
+import { readView } from '../../../store/mirror-store.js';
+import {
+  countCuration,
+  geneSelectors,
+  type Predicate,
+  paginationInput,
+  paginationOutput,
+} from '../../../tracks/curation-query.js';
+import {
+  validityClassifications,
+  validityMoi,
+  validityRow,
+} from '../../../tracks/validity/validity.js';
+
+const name = 'clingen_get_gene_validity';
+const selectors = {
+  genes: z
+    .array(z.string())
+    .min(1)
+    .optional()
+    .describe('HGNC symbols or IDs. A row may match any listed gene.'),
+  disease: optionalText.describe('MONDO ID or literal disease-name tokens.'),
+  classification: optionalText.describe(
+    'Classification: Definitive, Strong, Moderate, Limited, Disputed, Refuted, or No Known Disease Relationship.',
+  ),
+  moi: optionalText.describe('Mode of inheritance code: AD, AR, XL, SD, MT, or UD.'),
+  gcep: optionalText.describe(
+    'Exact Gene Curation Expert Panel name from clingen_list_reference with topic gceps. Case-insensitive.',
+  ),
+};
+const outputFilters = z.object({
+  genes: z.array(z.string()).optional().describe('Normalized gene filters.'),
+  disease: z.string().optional().describe('Effective MONDO or literal name filter.'),
+  classification: z.string().optional().describe('Effective validity classification.'),
+  moi: z.string().optional().describe('Effective mode-of-inheritance code.'),
+  gcep: z.string().optional().describe('Effective exact panel name.'),
+});
+const guidance =
+  'Relax the unmatched filters in clingen_get_gene_validity or check classifications, MOI codes and GCEPs with clingen_list_reference.';
+
+/** Query side of the gene-validity MCP tool. */
+export const getGeneValidityTool = tool(name, {
+  description:
+    'Find published ClinGen gene–disease validity assertions by gene, disease, classification, inheritance or exact panel. Use report URLs for assertion evidence and scores.',
+  annotations: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  input: z.strictObject({ ...selectors, ...paginationInput }),
+  output: z.object({
+    items: z
+      .array(validityRow)
+      .describe('Matching assertions ordered by classification date and unique report ID.'),
+    filters: outputFilters.describe('The normalized selectors applied to this search.'),
+    ...paginationOutput,
+    ...metadataShape,
+  }),
+  errors: [
+    {
+      reason: 'invalid_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A selector is missing or malformed.',
+      recovery:
+        'Supply at least one valid selector. Call clingen_list_reference with topic validity_classifications, moi or gceps for exact values.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The continuation is malformed or its search snapshot has changed.',
+      recovery: 'Repeat the same search without a cursor to start a new page sequence.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'mirror_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'No validity snapshot is published.',
+      recovery:
+        'Call clingen_list_reference with topic sources to inspect mirror readiness. Initialize the mirror using the installation instructions if no snapshot is available.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'mirror_database',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'The mirror database cannot serve this query.',
+      recovery: 'Check the mirror data directory and run the mirror verification command.',
+      thrownBy: 'service',
+    },
+  ],
+  handler(input) {
+    return readView((view) => {
+      const genes = input.genes ? geneSelectors(view, input.genes) : undefined;
+      const sources = genes ? (['validity', 'hgnc'] as const) : (['validity'] as const);
+      const disease = input.disease?.toLowerCase().replace(/^mondo:/, 'MONDO:');
+      const classification = input.classification?.toLowerCase();
+      const moi = input.moi?.toUpperCase();
+      const gcep = input.gcep?.toLowerCase();
+      const filters = { genes: genes?.genes, disease, classification, moi, gcep };
+      const predicates: Predicate[] = [];
+      if (genes) {
+        const terms: string[] = [];
+        if (genes.ids.length) terms.push(`hgnc_id IN (${genes.ids.map(() => '?').join(',')})`);
+        if (genes.symbols.length)
+          terms.push(`gene_key IN (${genes.symbols.map(() => '?').join(',')})`);
+        predicates.push({
+          name: 'genes',
+          sql: terms.join(' OR ') || '0',
+          bindings: [...genes.ids, ...genes.symbols],
+        });
+      }
+      if (disease) {
+        if (disease.startsWith('MONDO:')) {
+          if (!/^MONDO:\d{7}$/.test(disease))
+            throw validationError('Provide a seven-digit MONDO ID.', { reason: 'invalid_filter' });
+          predicates.push({ name: 'disease', sql: 'mondo_id = ?', bindings: [disease] });
+        } else {
+          predicates.push({
+            name: 'disease',
+            sql: 'rowid IN (SELECT rowid FROM validity_disease WHERE validity_disease MATCH ?)',
+            bindings: [ftsTokens(disease)],
+          });
+        }
+      }
+      if (classification) {
+        if (!validityClassifications.some((value) => value.toLowerCase() === classification)) {
+          throw validationError('Choose a ClinGen gene-validity classification.', {
+            reason: 'invalid_filter',
+          });
+        }
+        predicates.push({
+          name: 'classification',
+          sql: 'classification_key = ?',
+          bindings: [classification],
+        });
+      }
+      if (moi) {
+        if (!Object.hasOwn(validityMoi, moi))
+          throw validationError('Choose a ClinGen mode-of-inheritance code.', {
+            reason: 'invalid_filter',
+          });
+        predicates.push({ name: 'moi', sql: 'moi_key = ?', bindings: [moi.toLowerCase()] });
+      }
+      if (gcep) predicates.push({ name: 'gcep', sql: 'gcep_key = ?', bindings: [gcep] });
+      if (!predicates.length)
+        throw validationError('Supply at least one validity filter.', { reason: 'invalid_filter' });
+      if (!view.ready(['validity']))
+        throw serviceUnavailable('No ClinGen gene validity snapshot is published.', {
+          reason: 'mirror_unavailable',
+        });
+      const page = pageWindow(input, {
+        defaultLimit: 25,
+        maxLimit: 500,
+        filters,
+        generation: view.generation(sources),
+        tool: name,
+        keyTypes: ['string', 'string'],
+      });
+      const { total, misses, where } = countCuration(view.db, 'validity_assertion', predicates);
+      const after = page.after && z.tuple([z.string(), z.string()]).parse(page.after);
+      const rows = view.db
+        .prepare(`SELECT * FROM validity_assertion ${where.sql}
+          ${after ? 'AND (date_key < ? OR (date_key = ? AND assertion_id > ?))' : ''}
+        ORDER BY date_key DESC, assertion_id LIMIT ?`)
+        .all(...where.bindings, ...(after ? [after[0], after[0], after[1]] : []), page.limit + 1);
+      const hasMore = rows.length > page.limit;
+      const items = rows.slice(0, page.limit).map((row) => validityRow.parse(row));
+      const last = rows[page.limit - 1];
+      const coverage = !genes || view.ready(['hgnc']);
+      const notices = [
+        ...page.notices,
+        ...(genes?.notices ?? []),
+        'Scores and evidence are on the linked assertion report.',
+      ];
+      if (!coverage) notices.push('HGNC is unavailable. Results may omit matches to gene aliases.');
+      if (!total)
+        notices.push(
+          misses.length
+            ? `No matches for: ${misses.join(', ')}.`
+            : 'The selected filters have no matches in combination.',
+          guidance,
+        );
+      return {
+        items,
+        filters,
+        total,
+        limit: page.limit,
+        has_more: hasMore,
+        next_cursor:
+          hasMore && last
+            ? page.nextCursor([
+                z.string().parse(last.date_key),
+                z.string().parse(last.assertion_id),
+              ])
+            : null,
+        coverage_complete: coverage,
+        notices,
+        ...sourceMeta(view, sources),
+      };
+    });
+  },
+});

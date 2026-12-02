@@ -1,0 +1,89 @@
+/** @fileoverview Actionability empty-selector diagnostics against a populated mirror. */
+import { Buffer } from 'node:buffer';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { z } from 'zod';
+import { getActionability } from '@/mcp-server/tools/definitions/get-actionability.tool.js';
+import { sourceUrls } from '@/store/download-source.js';
+import { closeStore, configureStore, refreshMirror } from '@/store/mirror-store.js';
+import { actionabilityCohorts } from '@/tracks/actionability/actionability.js';
+import { sourceBodies } from './sources.js';
+
+let directory: string;
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'clingen-actionability-filters-'));
+  configureStore(actionabilityCohorts, {
+    directory,
+    fetch: async (input) => {
+      const url = String(input);
+      const source = Object.entries(sourceUrls).find(([, value]) => url === value)?.[0];
+      if (source === 'actionability_pediatric') return new Response(null, { status: 404 });
+      if (source && Object.hasOwn(sourceBodies, source))
+        return new Response(sourceBodies[source as keyof typeof sourceBodies]);
+      throw new Error(`Unexpected fixture request: ${url}`);
+    },
+  });
+  await refreshMirror();
+});
+
+afterEach(async () => {
+  closeStore();
+  await rm(directory, { recursive: true, force: true });
+});
+
+async function search(input: Record<string, unknown>) {
+  const result = await runToolContract(getActionability, input);
+  expect(result.isError).not.toBe(true);
+  const [block] = result.content;
+  if (block?.type !== 'text') throw new Error('Expected text content');
+  expect(JSON.parse(block.text)).toEqual(result.structuredContent);
+  return getActionability.output.parse(result.structuredContent);
+}
+
+it('names individually empty Actionability selectors in the available scope', async () => {
+  const result = await search({ gene: 'ALPHA', curation_id: 'AC11', condition: 'MONDO:9999999' });
+  expect(result).toMatchObject({ items: [], total: 0, complete: false });
+  expect(result.notices).toEqual([
+    expect.stringContaining('Partial coverage'),
+    'Filters with no matches in the available summaries: curation_id, condition.',
+    expect.stringContaining('include_retracted'),
+  ]);
+  const retracted = await search({ curation_id: 'AC11', include_retracted: true });
+  expect(retracted).toMatchObject({ total: 1, items: [{ curation_id: 'AC11', retracted: true }] });
+});
+
+it('explains an empty intersection when the individual selectors match different pairs', async () => {
+  const result = await search({ gene: 'ALPHA', condition: 'Beta syndrome', context: 'adult' });
+  expect(result).toMatchObject({ items: [], total: 0, complete: true });
+  expect(result.notices).toEqual([
+    'The selected filters have no matches in combination in the available summaries.',
+    expect.stringContaining('include_retracted'),
+  ]);
+});
+
+it('keeps a clamped page and a terminal page distinct from an empty search', async () => {
+  const filters = { gene: 'ALPHA', context: 'adult', include_retracted: true };
+  const capped = await search({ ...filters, limit: 101 });
+  expect(capped).toMatchObject({ total: 2, limit: 100 });
+  expect(capped.notices).toEqual([expect.stringContaining('100')]);
+  const first = await search({ ...filters, limit: 1 });
+  const decoded = Buffer.from(z.string().parse(first.next_cursor), 'base64url').toString();
+  const [version, binding] = z
+    .tuple([z.literal(1), z.string(), z.unknown()])
+    .parse(JSON.parse(decoded));
+  const cursor = Buffer.from(JSON.stringify([version, binding, [0, 'adult', 'AC99']])).toString(
+    'base64url',
+  );
+  const last = await search({ ...filters, limit: 1, cursor });
+  expect(last).toMatchObject({
+    total: 2,
+    items: [],
+    has_more: false,
+    next_cursor: null,
+    notices: [],
+  });
+});
