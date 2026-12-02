@@ -1,6 +1,6 @@
 # clingen-mcp-server - Directory Structure
 
-Generated on: 2026-12-02 01:07:49
+Generated on: 2026-12-02 11:09:49
 
 ```text
 clingen-mcp-server/
@@ -135,6 +135,9 @@ clingen-mcp-server/
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
+├── skills/
+│   └── clingen-guide/
+│       └── SKILL.md
 ├── src/
 │   ├── mcp-server/
 │   │   ├── prompts/
@@ -164,6 +167,7 @@ clingen-mcp-server/
 │   ├── tracks/
 │   │   ├── actionability/
 │   │   │   ├── actionability.ts
+│   │   │   ├── assertions.ts
 │   │   │   └── curation.ts
 │   │   ├── dosage/
 │   │   │   ├── dosage-input.ts
@@ -187,11 +191,6 @@ clingen-mcp-server/
 │   │   ├── actionability-filters.test.ts
 │   │   ├── curations.test.ts
 │   │   └── sources.ts
-│   ├── fuzz/
-│   ├── integration/
-│   ├── prompts/
-│   ├── resources/
-│   ├── smoke/
 │   ├── store/
 │   │   ├── delimited-download.test.ts
 │   │   ├── gene-batch-plan.test.ts
@@ -199,7 +198,6 @@ clingen-mcp-server/
 │   │   ├── read-document.test.ts
 │   │   ├── refresh-worker.test.ts
 │   │   └── sqlite-runtime.test.ts
-│   ├── tools/
 │   └── variants/
 │       └── variant-contract.test.ts
 ├── .dockerignore
