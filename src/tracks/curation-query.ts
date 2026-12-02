@@ -1,4 +1,4 @@
-/** @fileoverview Shared predicate construction for ClinGen validity and dosage reads. */
+/** @fileoverview Shared predicate construction for ClinGen validity, dosage and variant reads. */
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';

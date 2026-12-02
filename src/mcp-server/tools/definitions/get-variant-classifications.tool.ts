@@ -20,6 +20,7 @@ const failure = criteriaFailure.describe(
   'Live evidence outcome. not_found_upstream means the repository returned no record. upstream_timeout and upstream_unavailable identify request failures. invalid_response means the reply failed evidence and identity checks.',
 );
 const guidance = z.string().describe('Next step to confirm the UUID or obtain evidence.');
+const uuidGuidance = 'Find valid UUIDs with clingen_search_variant_classifications and retry.';
 const detailItem = z
   .union([
     z
@@ -73,13 +74,23 @@ const detailItem = z
         guidance,
       })
       .describe('No snapshot header and the live repository lookup failed.'),
+    z
+      .object({
+        input: ids.input,
+        status: z.literal('invalid').describe('The input failed UUID validation.'),
+        reason: z
+          .literal('invalid_uuid')
+          .describe('The supplied value is not a classification UUID.'),
+        guidance,
+      })
+      .describe('Malformed classification UUID.'),
   ])
   .describe('Outcome for a requested classification UUID.');
 
 /** Get live criterion assessments for up to ten requested classification UUIDs. */
 export const getVariantClassifications = tool('clingen_get_variant_classifications', {
   description:
-    'Get live criterion assessments, contribution dates and evidence comments for Evidence Repository UUIDs from clingen_search_variant_classifications. Returns the available classification header and a per-UUID reason when live evidence is unavailable.',
+    'Get live criterion assessments, contribution dates and evidence comments for Evidence Repository UUIDs from clingen_search_variant_classifications. Returns available headers and per-item reasons for invalid UUIDs or unavailable evidence.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.strictObject({
     uuids: z
@@ -101,8 +112,8 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The UUID list is empty or one of the first ten entries is not a valid UUID.',
-      recovery: 'Find valid UUIDs with clingen_search_variant_classifications and retry.',
+      when: 'The UUID list is empty.',
+      recovery: uuidGuidance,
     },
     {
       reason: 'mirror_database',
@@ -113,24 +124,28 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
     },
   ],
   async handler({ uuids }, ctx) {
-    const requested = uuids.slice(0, 10);
-    const normalized = requested.map((uuid) => uuid.trim().toLowerCase());
-    if (!requested.length || normalized.some((uuid) => !uuidPattern.test(uuid))) {
-      throw ctx.fail('invalid_filter', 'Provide one or more valid classification UUIDs.');
-    }
-    const unique = [...new Set(normalized)];
-    const snapshot = readView((view) => ({
+    if (!uuids.length)
+      throw ctx.fail('invalid_filter', 'Provide at least one classification UUID.');
+    const requested = uuids.slice(0, 10).map((input) => {
+      const uuid = input.trim().toLowerCase();
+      return { input, uuid: uuidPattern.test(uuid) ? uuid : undefined };
+    });
+    const unique = [
+      ...new Set(requested.flatMap(({ uuid }) => (uuid === undefined ? [] : [uuid]))),
+    ];
+    const { headers: mirror, ...metadata } = readView((view) => ({
       headers: headers(view, unique),
       ...sourceMeta(view, classificationsSources),
     }));
-    const { headers: mirror, ...metadata } = snapshot;
     const live = new Map(
       await Promise.all(
         unique.map(async (uuid) => [uuid, await criteria(uuid, ctx.signal)] as const),
       ),
     );
-    const items = normalized.map((uuid, index): z.infer<typeof detailItem> => {
-      const input = requested[index] ?? uuid;
+    const items = requested.map(({ input, uuid }): z.infer<typeof detailItem> => {
+      if (uuid === undefined) {
+        return { input, status: 'invalid', reason: 'invalid_uuid', guidance: uuidGuidance };
+      }
       const header = mirror.get(uuid);
       const result = live.get(uuid);
       if (!result) throw internalError('No result for a requested classification UUID.');

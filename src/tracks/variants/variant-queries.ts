@@ -3,6 +3,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { ftsTokens, pageWindow, sourceMeta } from '../../shared/query.js';
 import type { ReadView } from '../../store/contracts.js';
+import { countCuration, type Predicate, predicateWhere } from '../curation-query.js';
 import {
   classificationsSources,
   uuidPattern,
@@ -97,6 +98,16 @@ export const variantCountsSchema = z.object({
     .describe('Classification counts grouped by expert panel.'),
 });
 
+const countGroups = z.array(
+  z.object({
+    hgnc_id: z.string(),
+    classification: z.string(),
+    vcep: z.string(),
+    count: z.number(),
+  }),
+);
+const panelRows = z.array(z.object({ name: z.string(), count: z.number() }));
+
 /** Count all classifications, including retractions, grouped by resolved gene. */
 export function geneVariantCounts(
   view: ReadView,
@@ -104,25 +115,16 @@ export function geneVariantCounts(
 ): Map<string, z.infer<typeof variantCountsSchema>> {
   const counts = new Map<string, z.infer<typeof variantCountsSchema>>();
   if (ids.length === 0) return counts;
-  const groups = z
-    .array(
-      z.object({
-        hgnc_id: z.string(),
-        classification: z.string(),
-        vcep: z.string(),
-        count: z.number(),
-      }),
-    )
-    .parse(
-      view.db
-        .prepare(`
+  const groups = countGroups.parse(
+    view.db
+      .prepare(`
     SELECT hgnc_id, json_extract(record, '$.classification') AS classification,
       json_extract(record, '$.vcep') AS vcep, COUNT(*) AS count
     FROM variant_classification WHERE hgnc_id IN (${ids.map(() => '?').join(',')})
     GROUP BY 1, 2, 3 ORDER BY 2, 3
   `)
-        .all(...ids),
-    );
+      .all(...ids),
+  );
   for (const { hgnc_id, classification, vcep, count } of groups) {
     const summary = counts.get(hgnc_id) ?? { total: 0, by_classification: [], by_vcep: [] };
     summary.total += count;
@@ -141,7 +143,7 @@ export function geneVariantCounts(
 
 /** List observed VCEP names and counts with original spelling. */
 export function variantPanels(view: ReadView): { name: string; count: number }[] {
-  return z.array(z.object({ name: z.string(), count: z.number() })).parse(
+  return panelRows.parse(
     view.db
       .prepare(`
     SELECT json_extract(record, '$.vcep') AS name, COUNT(*) AS count
@@ -174,12 +176,6 @@ export function resolveVariantGene(view: ReadView, gene: string | undefined) {
   return resolved;
 }
 
-interface Clause {
-  args: string[];
-  field: keyof VariantFilters;
-  sql: string;
-}
-
 /** Read a filter-bound page, totals and coverage from the same transaction. */
 export function variants(
   view: ReadView,
@@ -196,83 +192,74 @@ export function variants(
     generation: view.generation(classificationsSources),
     keyTypes: ['string', 'string'],
   });
-  const clauses: Clause[] = [];
+  const clauses: Predicate[] = [];
   if (filters.gene) {
     clauses.push(
       resolvedGene
         ? {
-            field: 'gene',
+            name: 'gene',
             sql: '(hgnc_id = ? OR gene = ?)',
-            args: [resolvedGene.id, resolvedGene.symbol.toUpperCase()],
+            bindings: [resolvedGene.id, resolvedGene.symbol.toUpperCase()],
           }
         : {
-            field: 'gene',
+            name: 'gene',
             sql: /^HGNC:/.test(filters.gene) ? 'hgnc_id = ?' : 'gene = ?',
-            args: [filters.gene],
+            bindings: [filters.gene],
           },
     );
   }
   if (filters.condition?.startsWith('MONDO:')) {
-    clauses.push({ field: 'condition', sql: 'condition_id = ?', args: [filters.condition] });
+    clauses.push({ name: 'condition', sql: 'condition_id = ?', bindings: [filters.condition] });
   } else if (filters.condition) {
     const tokens = ftsTokens(filters.condition);
     clauses.push({
-      field: 'condition',
+      name: 'condition',
       sql: 'uuid IN (SELECT uuid FROM variant_name WHERE variant_name MATCH ?)',
-      args: [`condition : (${tokens}) OR title : (${tokens})`],
+      bindings: [`condition : (${tokens}) OR title : (${tokens})`],
     });
   }
-  for (const [field, column, value] of [
+  for (const [name, column, value] of [
     ['clinvar_variation_id', 'clinvar_id', filters.clinvar_variation_id],
     ['caid', 'caid', filters.caid],
     ['classification', 'classification', filters.classification],
     ['vcep', 'panel', filters.vcep],
   ] as const) {
-    if (value !== undefined) clauses.push({ field, sql: `${column} = ?`, args: [value] });
+    if (value !== undefined) clauses.push({ name, sql: `${column} = ?`, bindings: [value] });
   }
-  for (const [field, direction, code] of [
+  for (const [name, direction, code] of [
     ['criterion_met', 'met', filters.criterion_met],
     ['criterion_not_met', 'not_met', filters.criterion_not_met],
   ] as const) {
     if (code !== undefined)
       clauses.push({
-        field,
+        name,
         sql: 'uuid IN (SELECT uuid FROM variant_criterion WHERE direction = ? AND code = ?)',
-        args: [direction, code],
+        bindings: [direction, code],
       });
   }
   switch (resolution?.resolved_via) {
     case 'mirror_hgvs':
       if (filters.hgvs)
         clauses.push({
-          field: 'hgvs',
+          name: 'hgvs',
           sql: 'uuid IN (SELECT uuid FROM variant_hgvs WHERE hgvs = ?)',
-          args: [filters.hgvs],
+          bindings: [filters.hgvs],
         });
       break;
     case 'allele_registry':
-      clauses.push({ field: 'hgvs', sql: 'caid = ?', args: [resolution.caid] });
+      clauses.push({ name: 'hgvs', sql: 'caid = ?', bindings: [resolution.caid] });
       break;
     case 'unresolved':
-      clauses.push({ field: 'hgvs', sql: '0', args: [] });
+      clauses.push({ name: 'hgvs', sql: '0', bindings: [] });
   }
   if (filters.exclude_retracted)
-    clauses.push({ field: 'exclude_retracted', sql: 'retracted IS NOT 1', args: [] });
-  const where = (conditions: readonly string[]) =>
-    conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
-  const total = (selected: readonly Clause[]) =>
-    z
-      .number()
-      .parse(
-        view.db
-          .prepare(
-            `SELECT COUNT(*) AS count FROM variant_classification${where(selected.map((clause) => clause.sql))}`,
-          )
-          .get(...selected.flatMap((clause) => clause.args))?.count,
-      );
-  const count = total(clauses);
-  const predicates = clauses.map((clause) => clause.sql);
-  const args: (string | number)[] = clauses.flatMap((clause) => clause.args);
+    clauses.push({ name: 'exclude_retracted', sql: 'retracted IS NOT 1', bindings: [] });
+  const { total: count, misses: emptyFilters } = countCuration(
+    view.db,
+    'variant_classification',
+    clauses,
+  );
+  const paged = [...clauses];
   if (window.after) {
     const [date, uuid] = window.after;
     if (
@@ -286,14 +273,18 @@ export function variants(
         reason: 'invalid_cursor',
       });
     }
-    predicates.push('(sort_date <= ? AND (sort_date < ? OR uuid > ?))');
-    args.push(date, date, uuid);
+    paged.push({
+      name: 'cursor',
+      sql: 'sort_date <= ? AND (sort_date < ? OR uuid > ?)',
+      bindings: [date, date, uuid],
+    });
   }
+  const pageWhere = predicateWhere(paged);
   const rows = view.db
     .prepare(
-      `SELECT uuid, sort_date, record FROM variant_classification${where(predicates)} ORDER BY sort_date DESC, uuid LIMIT ?`,
+      `SELECT uuid, sort_date, record FROM variant_classification ${pageWhere.sql} ORDER BY sort_date DESC, uuid LIMIT ?`,
     )
-    .all(...args, window.limit + 1);
+    .all(...pageWhere.bindings, window.limit + 1);
   const hasMore = rows.length > window.limit;
   const last = hasMore ? rows[window.limit - 1] : undefined;
   const items = rows.slice(0, window.limit).map(({ record }) => {
@@ -305,8 +296,6 @@ export function variants(
       ...(filters.fields.includes('pmids') && { pmids }),
     };
   });
-  const emptyFilters =
-    count === 0 ? clauses.filter((clause) => total([clause]) === 0).map(({ field }) => field) : [];
   const notices = [...window.notices];
   if (count === 0) {
     if (emptyFilters.includes('gene'))

@@ -25,17 +25,27 @@ const classification = z.enum([
   'Likely Benign',
   'Benign',
 ]);
+const classificationAliases = new Map([
+  ['vus', classification.enum['Uncertain Significance'].toLowerCase()],
+  ['lp', classification.enum['Likely Pathogenic'].toLowerCase()],
+  ['lb', classification.enum['Likely Benign'].toLowerCase()],
+]);
+const digits = /^\d+$/;
+const clinvarGuidance =
+  'Use a digits-only ClinVar Variation ID or an unversioned VCV accession with nine digits. The mirror cannot select a ClinVar accession version.';
 const text = z.string().optional();
 const filterShape = {
   gene: optionalText.describe('HGNC symbol or ID.'),
-  clinvar_variation_id: optionalText.describe('ClinVar Variation ID as digits.'),
+  clinvar_variation_id: optionalText.describe(
+    'ClinVar Variation ID as digits or an unversioned VCV accession with nine digits, such as VCV000142423.',
+  ),
   caid: optionalText.describe('Canonical Allele Registry ID, such as CA229778.'),
   hgvs: text.describe(
     'An exact accession-qualified HGVS expression, with its reference version where applicable. On a mirror miss, a standalone expression is sent as the hgvs parameter to the ClinGen Allele Registry.',
   ),
   condition: optionalText.describe('Exact MONDO ID or literal condition name tokens.'),
   classification: optionalText.describe(
-    'Pathogenic, Likely Pathogenic, Uncertain Significance, Likely Benign or Benign. Case-insensitive.',
+    'Pathogenic, Likely Pathogenic (LP), Uncertain Significance (VUS), Likely Benign (LB) or Benign. Case-insensitive.',
   ),
   criterion_met: optionalText.describe(
     'Exact applied ACMG/AMP criterion code, including any strength suffix.',
@@ -90,7 +100,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     filters: z
       .object({
         gene: text.describe('Gene symbol or HGNC ID supplied for the search.'),
-        clinvar_variation_id: text.describe('ClinVar Variation ID supplied for the search.'),
+        clinvar_variation_id: text.describe('Normalized ClinVar Variation ID used for the search.'),
         caid: text.describe(
           'CAid supplied for the search. A CAid inferred from HGVS appears in resolution.',
         ),
@@ -137,9 +147,8 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A classification selector is missing or invalid, or a gene symbol is ambiguous.',
-      recovery:
-        "Check the tool's selector schema. Call clingen_list_reference for accepted curation codes.",
+      when: 'A classification selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects an HGVS expression.',
+      recovery: 'Check the accepted selector forms in the tool input schema.',
     },
     {
       reason: 'invalid_cursor',
@@ -175,25 +184,42 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     const { limit, cursor, ...supplied } = input;
     const gene =
       supplied.gene &&
-      (/^\d+$/.test(supplied.gene) ? `HGNC:${supplied.gene}` : supplied.gene.toUpperCase());
+      (digits.test(supplied.gene) ? `HGNC:${supplied.gene}` : supplied.gene.toUpperCase());
     const caid = supplied.caid?.toUpperCase();
     const condition =
       supplied.condition &&
       (/^mondo:/i.test(supplied.condition)
         ? supplied.condition.toUpperCase()
         : supplied.condition.toLowerCase());
+    const assertion = supplied.classification?.toLowerCase();
+    let clinvar = supplied.clinvar_variation_id;
+    if (clinvar && !digits.test(clinvar)) {
+      const accession = clinvar.slice(3);
+      if (
+        clinvar.length !== 12 ||
+        clinvar.slice(0, 3).toUpperCase() !== 'VCV' ||
+        !digits.test(accession) ||
+        Number(accession) === 0
+      ) {
+        throw ctx.fail('invalid_filter', 'The clinvar_variation_id selector is invalid.', {
+          recovery: { hint: clinvarGuidance },
+        });
+      }
+      clinvar = String(Number(accession));
+    }
     const filters: VariantFilters = {
       ...supplied,
       gene,
       caid,
       condition,
-      classification: supplied.classification?.toLowerCase(),
+      clinvar_variation_id: clinvar,
+      classification: assertion && (classificationAliases.get(assertion) ?? assertion),
       criterion_met: supplied.criterion_met?.toUpperCase(),
       criterion_not_met: supplied.criterion_not_met?.toUpperCase(),
       vcep: supplied.vcep?.toLowerCase(),
       fields: [...new Set(supplied.fields)].sort(),
     };
-    const { hgvs, clinvar_variation_id: clinvar, classification: assertion } = filters;
+    const { hgvs, classification: normalizedAssertion } = filters;
     if (
       ![
         gene,
@@ -201,7 +227,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         condition,
         hgvs,
         clinvar,
-        assertion,
+        normalizedAssertion,
         filters.criterion_met,
         filters.criterion_not_met,
         filters.vcep,
@@ -209,23 +235,29 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       !filters.exclude_retracted
     )
       throw ctx.fail('invalid_filter', 'Provide at least one classification filter.');
+    if (gene && !/^(?:HGNC:\d+|[A-Z][A-Z0-9_.-]*)$/.test(gene)) {
+      throw ctx.fail('invalid_filter', 'For gene, provide an HGNC symbol or ID.');
+    }
+    if (caid && !/^CA\d+$/.test(caid)) {
+      throw ctx.fail('invalid_filter', 'For caid, provide CA followed by digits.');
+    }
+    if (condition?.startsWith('MONDO:') && !/^MONDO:\d{7}$/.test(condition)) {
+      throw ctx.fail('invalid_filter', 'For condition, provide MONDO: followed by seven digits.');
+    }
     if (
-      (gene && !/^(?:HGNC:\d+|[A-Z][A-Z0-9_.-]*)$/.test(gene)) ||
-      (caid && !/^CA\d+$/.test(caid)) ||
-      (condition?.startsWith('MONDO:') && !/^MONDO:\d{7}$/.test(condition)) ||
-      (clinvar && !/^\d+$/.test(clinvar)) ||
-      (assertion && !classification.options.some((item) => item.toLowerCase() === assertion))
+      normalizedAssertion &&
+      !classification.options.some((item) => item.toLowerCase() === normalizedAssertion)
     ) {
       throw ctx.fail(
         'invalid_filter',
-        'A gene, allele, condition or classification selector is invalid.',
+        'For classification, provide Pathogenic, Likely Pathogenic (LP), Uncertain Significance (VUS), Likely Benign (LB), or Benign.',
       );
     }
     if (condition && !condition.startsWith('MONDO:') && !/[\p{L}\p{N}]/u.test(condition)) {
       throw ctx.fail('invalid_filter', 'Use at least one letter or number in a condition name.');
     }
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
-      throw ctx.fail('invalid_filter', 'Use a positive integer page size.');
+      throw ctx.fail('invalid_filter', 'For limit, use a positive integer page size.');
     }
     const requireSnapshot = (isReady: boolean) => {
       if (!isReady)
@@ -237,7 +269,10 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       const ready = view.ready(['classifications']);
       if (hgvs !== undefined && (!ready || !hasHgvs(view, hgvs))) {
         if (!isRegistryHgvs(hgvs))
-          throw ctx.fail('invalid_filter', 'Use a standalone accession-qualified HGVS expression.');
+          throw ctx.fail(
+            'invalid_filter',
+            'For hgvs, use a standalone accession-qualified HGVS expression.',
+          );
         requireSnapshot(ready);
         resolveVariantGene(view, gene);
         return {
@@ -257,6 +292,15 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     });
     if (local.kind === 'local') return local.result;
     const resolved = await resolveHgvs(local.hgvs, ctx.signal);
+    if ('rejected' in resolved) {
+      const { errorType, message } = resolved.rejected;
+      throw ctx.fail('invalid_filter', `Allele Registry rejected hgvs (${errorType}): ${message}`, {
+        errorType,
+        recovery: {
+          hint: 'Correct the hgvs expression or search by CAid or ClinVar Variation ID.',
+        },
+      });
+    }
     return readView((view) => {
       requireSnapshot(view.ready(['classifications']));
       if (cursor && local.generation !== view.generation(classificationsSources)) {

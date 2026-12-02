@@ -56,10 +56,6 @@ export const assessmentSchema = z
   .object({
     assessment_id: z.string().describe('Published identifier of the criterion assessment.'),
     criterion: z.string().describe('ACMG/AMP criterion label as published.'),
-    default_strength: z
-      .string()
-      .optional()
-      .describe('Default strength for the criterion, when supplied.'),
     strength: z.string().optional().describe('Strength applied in this assessment, when supplied.'),
     outcome: z.enum(['Met', 'Not Met']).describe('Expert panel determination for this criterion.'),
     contribution_dates: z
@@ -111,14 +107,16 @@ export function parseSepio(
       let current = frame.owner;
       if (item.type === 'CriterionAssessment') {
         const found = assessment.parse(raw);
+        const outcome = found.statementOutcome.label;
+        // SEPIO can put the applied strength in the criterion label metadata for a met assessment.
+        const strength =
+          found.strength?.label ??
+          (outcome === 'Met' ? found.criterion.defaultStrength?.label : undefined);
         current = {
           assessment_id: found.id,
           criterion: found.criterion.label,
-          ...(found.criterion.defaultStrength && {
-            default_strength: found.criterion.defaultStrength.label,
-          }),
-          ...(found.strength && { strength: found.strength.label }),
-          outcome: found.statementOutcome.label,
+          ...(strength === undefined ? {} : { strength }),
+          outcome,
           contribution_dates: [],
           comments: [],
         };

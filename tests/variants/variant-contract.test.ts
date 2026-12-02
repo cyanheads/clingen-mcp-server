@@ -541,6 +541,83 @@ it('distinguishes a confirmed Registry miss from an unavailable resolution', asy
   );
 });
 
+it('reports a typed Registry 400 as an HGVS input error without retrying', async () => {
+  await seed();
+  useLiveClock();
+  live.mockResolvedValueOnce(
+    Response.json(
+      {
+        errorType: 'IncorrectReferenceAllele',
+        message: 'Reference allele does not match.',
+        region: 'upstream-only data',
+      },
+      { status: 400 },
+    ),
+  );
+  const pending = runToolContract(search, { hgvs: registryHgvs });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expectError(
+    result,
+    JsonRpcErrorCode.ValidationError,
+    'invalid_filter',
+    'Correct the hgvs expression',
+  );
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      message: expect.stringContaining('Reference allele does not match.'),
+      data: { errorType: 'IncorrectReferenceAllele' },
+    },
+  });
+  expect(onlyText(result)).toContain('IncorrectReferenceAllele');
+  expect(onlyText(result)).toContain('Reference allele does not match.');
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
+it('keeps malformed Registry 400 replies and transient 5xx replies as service failures', async () => {
+  await seed();
+  useLiveClock();
+  live
+    .mockResolvedValueOnce(Response.json({ errorType: 'HgvsParsingError' }, { status: 400 }))
+    .mockImplementation(async () =>
+      Response.json({ errorType: 'InternalServerError', message: 'Unavailable' }, { status: 500 }),
+    );
+  for (const calls of [1, 4]) {
+    const pending = runToolContract(search, { hgvs: registryHgvs });
+    await vi.runAllTimersAsync();
+    expectError(
+      await pending,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'allele_resolution_unavailable',
+      'ClinVar Variation ID',
+    );
+    expect(live).toHaveBeenCalledTimes(calls);
+  }
+});
+
+it('accepts classification aliases and unversioned VCV accessions', async () => {
+  await seed();
+  for (const [alias, full] of [
+    ['VUS', 'Uncertain Significance'],
+    ['LP', 'Likely Pathogenic'],
+    ['LB', 'Likely Benign'],
+  ] as const) {
+    expect(await searchResult({ classification: alias })).toEqual(
+      await searchResult({ classification: full }),
+    );
+  }
+  expect(await searchResult({ clinvar_variation_id: 'vcv000012345' })).toEqual(
+    await searchResult({ clinvar_variation_id: '12345' }),
+  );
+  expectError(
+    await runToolContract(search, { clinvar_variation_id: 'VCV000012345.1' }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_filter',
+    'unversioned VCV',
+  );
+  expect(live).not.toHaveBeenCalled();
+});
+
 it.each([' sample note', '\tmetadata', '\u0000', 'extra', 'AC'])(
   'rejects an HGVS selector with suffix %j before consulting the Allele Registry',
   async (suffix) => {
@@ -550,7 +627,7 @@ it.each([' sample note', '\tmetadata', '\u0000', 'extra', 'AC'])(
       await runToolContract(search, { hgvs: registryHgvs + suffix }),
       JsonRpcErrorCode.ValidationError,
       'invalid_filter',
-      'clingen_list_reference',
+      'accepted selector forms',
     );
     expect(live).not.toHaveBeenCalled();
   },
@@ -652,27 +729,35 @@ it('reports oversized live evidence as invalid while retaining the published hea
 });
 
 it('reports invalid inputs and an uninitialized mirror as recoverable tool errors', async () => {
-  for (const input of [
-    { gene: '' },
-    { caid: 'a1' },
-    { hgvs: 'invalid' },
-    { gene: 'NEWGENE', limit: 0 },
-  ]) {
+  for (const [input, message] of [
+    [{ gene: '' }, 'at least one classification filter'],
+    [{ gene: 'HGNC:BAD' }, 'For gene'],
+    [{ caid: 'a1' }, 'For caid'],
+    [{ condition: 'MONDO:1' }, 'For condition'],
+    [{ classification: 'unknown' }, 'For classification'],
+    [{ hgvs: 'invalid' }, 'For hgvs'],
+    [{ gene: 'NEWGENE', limit: 0 }, 'For limit'],
+  ] as const) {
+    const result = await runToolContract(search, input);
     expectError(
-      await runToolContract(search, input),
+      result,
       JsonRpcErrorCode.ValidationError,
       'invalid_filter',
-      'clingen_list_reference',
+      'accepted selector forms',
     );
+    expect(onlyText(result)).toContain(message);
   }
-  for (const uuids of [[], ['invalid']]) {
-    expectError(
-      await runToolContract(detail, { uuids }),
-      JsonRpcErrorCode.ValidationError,
-      'invalid_filter',
-      'clingen_search_variant_classifications',
-    );
-  }
+  expectError(
+    await runToolContract(detail, { uuids: [] }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_filter',
+    'clingen_search_variant_classifications',
+  );
+  const invalid = await runToolContract(detail, { uuids: ['invalid'] });
+  expect(JSON.parse(onlyText(invalid))).toEqual(invalid.structuredContent);
+  expect(detail.output.parse(invalid.structuredContent).items).toMatchObject([
+    { input: 'invalid', status: 'invalid', reason: 'invalid_uuid' },
+  ]);
   expectError(
     await runToolContract(search, { gene: 'NEWGENE' }),
     JsonRpcErrorCode.ServiceUnavailable,
@@ -708,6 +793,40 @@ const document = (uuid: string, evidenceLine: unknown[] = []) => ({
   variant: { id: 'CAR:CA777', relatedIdentifier: [{ id: 'ClinVar:777', label: 'Live title' }] },
   statementOutcome: { label: 'Likely Pathogenic' },
   assertionMethod: { '@id': guideline },
+});
+
+it('reports applied strength from live evidence without a mirror header', async () => {
+  await seed();
+  useLiveClock();
+  live.mockResolvedValueOnce(
+    Response.json(
+      document(fourth, [
+        {
+          evidenceItem: [
+            {
+              id: 'assessment',
+              type: 'CriterionAssessment',
+              criterion: { label: 'BS1', defaultStrength: { label: 'Benign Supporting' } },
+              statementOutcome: { label: 'Met' },
+            },
+          ],
+        },
+      ]),
+    ),
+  );
+  const result = await runToolContract(detail, { uuids: [fourth] });
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items[0]).toMatchObject({
+    header_source: 'live',
+    assessments: [
+      {
+        assessment_id: 'assessment',
+        criterion: 'BS1',
+        strength: 'Benign Supporting',
+      },
+    ],
+  });
+  expect(onlyText(result)).not.toContain('default_strength');
 });
 
 it('attributes nested evidence, preserves input order, deduplicates UUIDs and defers entries above the budget', async () => {
@@ -750,7 +869,10 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
                                 {
                                   id: 'assessment-nested',
                                   type: 'CriterionAssessment',
-                                  criterion: { label: 'PM2' },
+                                  criterion: {
+                                    label: 'PM2',
+                                    defaultStrength: { label: 'Pathogenic Supporting' },
+                                  },
                                   statementOutcome: { label: 'Met' },
                                   contribution: [{ comments: 'Belongs to the nested assessment.' }],
                                 },
@@ -770,7 +892,7 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
                 {
                   id: 'assessment-b',
                   type: 'CriterionAssessment',
-                  criterion: { label: 'BS1' },
+                  criterion: { label: 'BS1', defaultStrength: { label: 'Benign Strong' } },
                   statementOutcome: { label: 'Not Met' },
                 },
               ],
@@ -786,7 +908,7 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
     throw new Error(`Unexpected evidence request ${input}`);
   });
   const uppercase = `  ${first.toUpperCase()}  `;
-  const uuids = [fourth, uppercase, ...Array<string>(8).fill(first), 'deferred'];
+  const uuids = [fourth, 'bad', uppercase, ...Array<string>(7).fill(first), 'deferred'];
   const pending = runToolContract(detail, { uuids });
   await vi.runAllTimersAsync();
   const result = await pending;
@@ -794,10 +916,11 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
   expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
   const { items, deferred } = detail.output.parse(result.structuredContent);
   expect(deferred).toEqual(['deferred']);
-  expect(items.map(({ uuid, input }) => [uuid, input])).toEqual([
+  expect(items.map((item) => ['uuid' in item ? item.uuid : undefined, item.input])).toEqual([
     [fourth, fourth],
+    [undefined, 'bad'],
     [first, uppercase],
-    ...Array(8).fill([first, first]),
+    ...Array(7).fill([first, first]),
   ]);
   expect(items[0]).toMatchObject({
     found: true,
@@ -813,7 +936,13 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
       retracted: null,
     },
   });
-  expect(items[1]).toMatchObject({
+  expect(items[1]).toEqual({
+    input: 'bad',
+    status: 'invalid',
+    reason: 'invalid_uuid',
+    guidance: expect.stringContaining('clingen_search_variant_classifications'),
+  });
+  expect(items[2]).toMatchObject({
     found: true,
     criteria_source: 'live',
     header_source: 'mirror',
@@ -822,7 +951,6 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
       {
         assessment_id: 'assessment-a',
         criterion: 'PS3_Strong',
-        default_strength: 'Strong',
         strength: 'Moderate',
         outcome: 'Met',
         contribution_dates: [
@@ -863,6 +991,7 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
       {
         assessment_id: 'assessment-nested',
         criterion: 'PM2',
+        strength: 'Pathogenic Supporting',
         outcome: 'Met',
         contribution_dates: [],
         comments: [
@@ -882,6 +1011,11 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
       },
     ],
   });
+  expect(onlyText(result)).not.toContain('default_strength');
+  const mirrored = items[2];
+  expect(mirrored && 'assessments' in mirrored && mirrored.assessments[2]).not.toHaveProperty(
+    'strength',
+  );
   expect(live).toHaveBeenCalledTimes(2);
 });
 

@@ -68,6 +68,9 @@ export const variantHeaderSchema = z
   .describe('One ClinGen Evidence Repository variant classification.');
 export type VariantHeader = z.infer<typeof variantHeaderSchema>;
 type Classification = VariantHeader & {
+  gene: string;
+  classification: string;
+  vcep: string;
   hgvs: string[];
   pmids: string[];
   interpretation_summary: string | null;
@@ -218,20 +221,20 @@ export const variantsCohort: Cohort = {
     const criteria = db.prepare('INSERT OR IGNORE INTO variant_criterion VALUES(?,?,?)');
     const genes = new Map<string, string | null>();
     for (const row of classifications(input)) {
-      if (row.gene && !genes.has(row.gene)) {
+      if (!genes.has(row.gene)) {
         const resolution = resolveGene(db, row.gene);
         genes.set(row.gene, resolution && 'id' in resolution ? resolution.id : null);
       }
-      row.hgnc_id = genes.get(row.gene ?? '') ?? null;
+      row.hgnc_id = genes.get(row.gene) ?? null;
       append.run(
         row.uuid,
-        row.gene?.toUpperCase() ?? '',
+        row.gene.toUpperCase(),
         row.hgnc_id,
         row.mondo_id,
         row.caid,
         row.clinvar_variation_id,
-        row.classification?.trim().toLowerCase() ?? '',
-        row.vcep?.trim().toLowerCase() ?? '',
+        row.classification.trim().toLowerCase(),
+        row.vcep.trim().toLowerCase(),
         row.published_date ?? '',
         row.retracted === null ? null : Number(row.retracted),
         JSON.stringify(row),

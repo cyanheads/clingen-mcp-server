@@ -29,13 +29,16 @@ const registryPacer = createPacer({
 const maxRegistryBytes = 2 * 1024 * 1024;
 const maxEvidenceBytes = 8 * 1024 * 1024;
 
-type FetchResult = { kind: 'response'; json: unknown } | { kind: 'not_found' | 'invalid_response' };
+type FetchResult =
+  | { kind: 'response'; status: 200 | 400; json: unknown }
+  | { kind: 'not_found' | 'invalid_response' };
 
 function getJson(
   url: URL,
   pacer: typeof evidencePacer,
   maxBytes: number,
   signal: AbortSignal,
+  acceptBadRequest = false,
 ): Promise<FetchResult> {
   return withRetry(
     ({ signal: attemptSignal }) =>
@@ -48,11 +51,11 @@ function getJson(
               redirect: 'error',
               headers: { accept: 'application/json' },
             });
-            if (!response.ok) {
+            const status = response.status;
+            if (!response.ok && !(acceptBadRequest && status === 400)) {
               await response.body?.cancel();
               if (response.status === 404) return { kind: 'not_found' };
               const retryAfter = response.headers.get('retry-after');
-              const status = response.status;
               if (status === 429)
                 throw rateLimited('ClinGen live endpoint throttled the request.', { retryAfter });
               throw serviceUnavailable('ClinGen live endpoint did not return data.', {
@@ -60,14 +63,14 @@ function getJson(
                 retryable: [408, 500, 502, 503, 504].includes(status),
               });
             }
-            if (response.status !== 200) {
+            if (status !== 200 && status !== 400) {
               await response.body?.cancel();
               return { kind: 'invalid_response' };
             }
             const body = await readDocument(response, maxBytes, deadline);
             try {
               const json: unknown = JSON.parse(body);
-              return { kind: 'response', json };
+              return { kind: 'response', status, json };
             } catch (error) {
               if (error instanceof SyntaxError) return { kind: 'invalid_response' };
               throw error;
@@ -82,7 +85,11 @@ function getJson(
             }
             if (error instanceof McpError) throw error;
             if (error instanceof TypeError)
-              throw serviceUnavailable('Could not connect to the ClinGen live endpoint.');
+              throw serviceUnavailable(
+                'Could not connect to the ClinGen live endpoint.',
+                {},
+                { cause: error },
+              );
             throw error;
           }
         },
@@ -99,16 +106,27 @@ function getJson(
   );
 }
 
+const registryIdentity = z.object({ '@id': z.string(), errorType: z.never().optional() });
+const registryRejection = z.object({
+  errorType: z.string().trim().min(1),
+  message: z.string().trim().min(1),
+});
+
 /** Resolves a local HGVS miss without treating unexpected responses as absent alleles. */
-export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<HgvsResolution> {
+export async function resolveHgvs(
+  hgvs: string,
+  signal: AbortSignal,
+): Promise<HgvsResolution | { rejected: z.infer<typeof registryRejection> }> {
   const url = new URL('https://reg.clinicalgenome.org/allele');
   url.searchParams.set('hgvs', hgvs);
   try {
-    const response = await getJson(url, registryPacer, maxRegistryBytes, signal);
-    if (response.kind === 'response') {
-      const identity = z
-        .object({ '@id': z.string(), errorType: z.never().optional() })
-        .safeParse(response.json);
+    const response = await getJson(url, registryPacer, maxRegistryBytes, signal, true);
+    if (response.kind === 'response' && response.status === 400) {
+      const rejected = registryRejection.safeParse(response.json);
+      if (rejected.success) return { rejected: rejected.data };
+    }
+    if (response.kind === 'response' && response.status === 200) {
+      const identity = registryIdentity.safeParse(response.json);
       if (identity.success) {
         if (identity.data['@id'] === '_:CA') return { resolved_via: 'unresolved' };
         const caid = /^https?:\/\/reg\.genome\.network\/allele\/(CA\d+)$/.exec(
