@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "description": "Query ClinGen expert-panel curations for gene validity, dosage sensitivity, clinical actionability, and variant pathogenicity via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/clingen-mcp-server#readme",
   "repository": "https://github.com/cyanheads/clingen-mcp-server",
@@ -19,16 +19,30 @@
     "ai-tools",
     "cyanheads",
     "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
     "clingen",
-    "genetics"
+    "genetics",
+    "clinical-genomics",
+    "gene-curation"
   ],
   "mcpServers": {
     "clingen-mcp-server": {
       "command": "npx",
       "args": ["-y", "@cyanheads/clingen-mcp-server"],
       "env": {
-        "MCP_TRANSPORT_TYPE": "stdio"
+        "MCP_TRANSPORT_TYPE": "stdio",
+        "CLINGEN_MIRROR_DIR": "${user_config.CLINGEN_MIRROR_DIR}"
       }
+    }
+  },
+  "userConfig": {
+    "CLINGEN_MIRROR_DIR": {
+      "type": "string",
+      "title": "ClinGen mirror directory",
+      "description": "Absolute path to a writable directory for the ClinGen SQLite mirror. Leave blank to use the per-user data directory.",
+      "default": ""
     }
   }
 }

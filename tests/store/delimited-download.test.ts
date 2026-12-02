@@ -23,6 +23,36 @@ it('retries a transient bulk failure before marking the source unavailable', asy
 });
 
 describe('delimited ClinGen files', () => {
+  it('classifies invalid UTF-8 as an invalid snapshot', async () => {
+    const fetchSource = vi.fn<typeof fetch>(async () => new Response(Uint8Array.of(0xc3)));
+    await expect(
+      downloadSource('mondo_titles', fetchSource, empty, new AbortController().signal),
+    ).resolves.toEqual({ kind: 'failed', reason: 'invalid_snapshot' });
+  });
+
+  it('cancels an oversized declared bulk response without accepting its records', async () => {
+    const cancel = vi.fn();
+    const fetchSource = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('MONDO:0000001\tFirst\n'));
+              controller.close();
+            },
+            cancel,
+          }),
+          {
+            headers: { 'content-length': String(129 * 1024 * 1024) },
+          },
+        ),
+    );
+    expect(
+      await downloadSource('mondo_titles', fetchSource, empty, new AbortController().signal),
+    ).toEqual({ kind: 'failed', reason: 'invalid_snapshot' });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('preserves BOM, byte-split Unicode, CRLF, quoted delimiters and empty fields', async () => {
     const body = '\uFEFFMONDO:0000001\t"A\té and ""quoted""\r\ncondition"\r\nMONDO:0000002\t';
     const bytes = new TextEncoder().encode(body);

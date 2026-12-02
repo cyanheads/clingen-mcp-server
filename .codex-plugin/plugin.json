@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "description": "Query ClinGen expert-panel curations for gene validity, dosage sensitivity, clinical actionability, and variant pathogenicity via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/clingen-mcp-server#readme",
   "repository": "https://github.com/cyanheads/clingen-mcp-server",
@@ -18,14 +18,19 @@
     "ai-tools",
     "cyanheads",
     "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
     "clingen",
-    "genetics"
+    "genetics",
+    "clinical-genomics",
+    "gene-curation"
   ],
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "clingen-mcp-server",
     "shortDescription": "Query ClinGen expert-panel curations for gene validity, dosage sensitivity, clinical actionability, and variant pathogenicity via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Query ClinGen expert-panel curations for gene validity, dosage sensitivity, clinical actionability, and variant pathogenicity via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Find expert-panel gene–disease assertions, dosage evidence for genes and copy-number intervals, and Adult and Pediatric actionability reports. Search the Evidence Repository for variant classifications and retrieve criterion assessments by UUID. Bulk queries use a local mirror with source dates and coverage on every result.",
     "developerName": "cyanheads",
     "category": "research",
     "capabilities": ["Read"],

@@ -4,11 +4,13 @@ import { createHash } from 'node:crypto';
 import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { parseDelimited } from '../shared/delimited.js';
+import { DocumentReadError, readDocument } from '../shared/read-document.js';
 import type { SourceId } from './contracts.js';
 
 const ftp = 'https://ftp.clinicalgenome.org';
 const kb = 'https://search.clinicalgenome.org/kb';
 const ac = 'https://actionability.clinicalgenome.org/ac';
+const maxSnapshotBytes = 128 * 1024 * 1024;
 
 /** Static endpoints, keyed by the stable source IDs used in provenance. */
 export const sourceUrls = {
@@ -161,10 +163,11 @@ async function readSource(
   let response: Response;
   let body: string;
   let hash: string;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   try {
     response = await fetchSource(url, {
       headers,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+      signal: deadline,
     });
     if (
       response.status === 304 &&
@@ -186,26 +189,18 @@ async function readSource(
       }
       return { kind: 'failed', reason: 'download_failed' };
     }
-    const decoder = new TextDecoder('utf-8', { fatal: true });
     const digest = createHash('sha256');
-    const parts: string[] = [];
-    let bytes = 0;
-    for await (const chunk of response.body) {
-      signal.throwIfAborted();
-      bytes += chunk.byteLength;
+    body = await readDocument(response, maxSnapshotBytes, deadline, (chunk) => {
       digest.update(chunk);
-      parts.push(decoder.decode(chunk, { stream: true }));
-    }
-    const length = response.headers.get('content-length');
-    if (length !== null && !response.headers.has('content-encoding') && bytes !== Number(length)) {
-      throw serviceUnavailable('ClinGen bulk download ended before its published content length.');
-    }
-    parts.push(decoder.decode());
-    body = parts.join('');
+    });
     hash = digest.digest('hex');
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof McpError) throw error;
+    if (error instanceof DocumentReadError) {
+      if (error.reason !== 'incomplete') return { kind: 'failed', reason: 'invalid_snapshot' };
+      throw serviceUnavailable('ClinGen bulk download did not match its published content length.');
+    }
     if (error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError')) {
       throw serviceUnavailable('ClinGen bulk source could not be read.', {}, { cause: error });
     }

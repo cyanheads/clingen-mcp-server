@@ -7,6 +7,7 @@ import {
   classificationsSources,
   variantHeaderSchema,
 } from '../../../tracks/variants/classifications.js';
+import { isRegistryHgvs } from '../../../tracks/variants/hgvs.js';
 import { resolveHgvs } from '../../../tracks/variants/live-evidence.js';
 import {
   hasHgvs,
@@ -29,8 +30,8 @@ const filterShape = {
   gene: optionalText.describe('HGNC symbol or ID.'),
   clinvar_variation_id: optionalText.describe('ClinVar Variation ID as digits.'),
   caid: optionalText.describe('Canonical Allele Registry ID, such as CA229778.'),
-  hgvs: optionalText.describe(
-    'An exact reference-sequence HGVS expression including its transcript version.',
+  hgvs: text.describe(
+    'An exact accession-qualified HGVS expression, with its reference version where applicable. On a mirror miss, a standalone expression is sent as the hgvs parameter to the ClinGen Allele Registry.',
   ),
   condition: optionalText.describe('Exact MONDO ID or literal condition name tokens.'),
   classification: optionalText.describe(
@@ -213,7 +214,6 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       (caid && !/^CA\d+$/.test(caid)) ||
       (condition?.startsWith('MONDO:') && !/^MONDO:\d{7}$/.test(condition)) ||
       (clinvar && !/^\d+$/.test(clinvar)) ||
-      (hgvs && !/^\S+:[cgmnrp]\.\S/.test(hgvs)) ||
       (assertion && !classification.options.some((item) => item.toLowerCase() === assertion))
     ) {
       throw ctx.fail(
@@ -234,8 +234,11 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         });
     };
     const local = readView((view) => {
-      requireSnapshot(view.ready(['classifications']));
-      if (hgvs && !hasHgvs(view, hgvs)) {
+      const ready = view.ready(['classifications']);
+      if (hgvs !== undefined && (!ready || !hasHgvs(view, hgvs))) {
+        if (!isRegistryHgvs(hgvs))
+          throw ctx.fail('invalid_filter', 'Use a standalone accession-qualified HGVS expression.');
+        requireSnapshot(ready);
         resolveVariantGene(view, gene);
         return {
           kind: 'registry' as const,
@@ -243,6 +246,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
           generation: view.generation(classificationsSources),
         };
       }
+      requireSnapshot(ready);
       return {
         kind: 'local' as const,
         result: variants(view, filters, hgvs ? { resolved_via: 'mirror_hgvs' } : undefined, {

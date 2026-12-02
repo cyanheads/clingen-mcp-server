@@ -1,0 +1,228 @@
+# clingen-mcp-server - Directory Structure
+
+Generated on: 2026-12-02 01:04:11
+
+```text
+clingen-mcp-server/
+├── .claude-plugin/
+│   └── plugin.json
+├── .codex-plugin/
+│   ├── mcp.json
+│   └── plugin.json
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.yml
+│   │   ├── config.yml
+│   │   └── feature_request.yml
+│   ├── workflows/
+│   │   └── codeql.yml
+│   ├── CODE_OF_CONDUCT.md
+│   ├── CONTRIBUTING.md
+│   ├── FUNDING.yml
+│   └── SECURITY.md
+├── .vscode/
+│   ├── extensions.json
+│   └── settings.json
+├── changelog/
+│   └── template.md
+├── docs/
+│   └── design.md
+├── framework-skills/
+│   ├── add-app-tool/
+│   │   └── SKILL.md
+│   ├── add-prompt/
+│   │   └── SKILL.md
+│   ├── add-resource/
+│   │   └── SKILL.md
+│   ├── add-service/
+│   │   └── SKILL.md
+│   ├── add-skill/
+│   │   └── SKILL.md
+│   ├── add-test/
+│   │   └── SKILL.md
+│   ├── add-tool/
+│   │   └── SKILL.md
+│   ├── api-auth/
+│   │   └── SKILL.md
+│   ├── api-canvas/
+│   │   └── SKILL.md
+│   ├── api-config/
+│   │   └── SKILL.md
+│   ├── api-context/
+│   │   └── SKILL.md
+│   ├── api-errors/
+│   │   └── SKILL.md
+│   ├── api-linter/
+│   │   └── SKILL.md
+│   ├── api-mirror/
+│   │   └── SKILL.md
+│   ├── api-services/
+│   │   ├── references/
+│   │   │   ├── graph.md
+│   │   │   ├── llm.md
+│   │   │   └── speech.md
+│   │   └── SKILL.md
+│   ├── api-telemetry/
+│   │   └── SKILL.md
+│   ├── api-testing/
+│   │   └── SKILL.md
+│   ├── api-utils/
+│   │   ├── references/
+│   │   │   ├── formatting.md
+│   │   │   ├── parsing.md
+│   │   │   └── security.md
+│   │   └── SKILL.md
+│   ├── api-workers/
+│   │   └── SKILL.md
+│   ├── code-simplifier/
+│   │   └── SKILL.md
+│   ├── design-mcp-server/
+│   │   └── SKILL.md
+│   ├── field-test/
+│   │   └── SKILL.md
+│   ├── git-wrapup/
+│   │   └── SKILL.md
+│   ├── maintenance/
+│   │   └── SKILL.md
+│   ├── orchestrations/
+│   │   ├── workflows/
+│   │   │   ├── field-test-fix.md
+│   │   │   ├── fix-wrapup-release.md
+│   │   │   ├── greenfield-build.md
+│   │   │   └── maintenance-release.md
+│   │   └── SKILL.md
+│   ├── polish-docs-meta/
+│   │   ├── references/
+│   │   │   ├── agent-protocol.md
+│   │   │   ├── package-meta.md
+│   │   │   ├── readme.md
+│   │   │   └── server-json.md
+│   │   └── SKILL.md
+│   ├── release-and-publish/
+│   │   └── SKILL.md
+│   ├── release-pr-review/
+│   │   └── SKILL.md
+│   ├── report-issue-framework/
+│   │   └── SKILL.md
+│   ├── report-issue-local/
+│   │   └── SKILL.md
+│   ├── security-pass/
+│   │   └── SKILL.md
+│   ├── setup/
+│   │   └── SKILL.md
+│   ├── techniques/
+│   │   ├── references/
+│   │   │   └── outline-on-overflow.md
+│   │   └── SKILL.md
+│   └── tool-defs-analysis/
+│       └── SKILL.md
+├── scripts/
+│   ├── build-changelog.ts
+│   ├── build.ts
+│   ├── check-dependency-specifiers.ts
+│   ├── check-docs-sync.ts
+│   ├── check-framework-antipatterns.ts
+│   ├── check-skill-versions.ts
+│   ├── check-skills-sync.ts
+│   ├── clean-mcpb.ts
+│   ├── clean.ts
+│   ├── devcheck.ts
+│   ├── install-otel.ts
+│   ├── lint-mcp.ts
+│   ├── lint-packaging.ts
+│   ├── list-skills.ts
+│   ├── prune-musl-packages.ts
+│   ├── release-github.ts
+│   └── tree.ts
+├── src/
+│   ├── mcp-server/
+│   │   ├── prompts/
+│   │   │   └── definitions/
+│   │   ├── resources/
+│   │   │   └── definitions/
+│   │   └── tools/
+│   │       └── definitions/
+│   │           ├── get-actionability.tool.ts
+│   │           ├── get-dosage-sensitivity.tool.ts
+│   │           ├── get-gene-validity.tool.ts
+│   │           ├── get-variant-classifications.tool.ts
+│   │           ├── list-reference.tool.ts
+│   │           ├── lookup-genes.tool.ts
+│   │           └── search-variant-classifications.tool.ts
+│   ├── shared/
+│   │   ├── delimited.ts
+│   │   ├── query.ts
+│   │   └── read-document.ts
+│   ├── store/
+│   │   ├── contracts.ts
+│   │   ├── download-source.ts
+│   │   ├── mirror-store.ts
+│   │   ├── rebuild-hgnc.ts
+│   │   ├── resolve-gene.ts
+│   │   └── sqlite.ts
+│   ├── tracks/
+│   │   ├── actionability/
+│   │   │   ├── actionability.ts
+│   │   │   └── curation.ts
+│   │   ├── dosage/
+│   │   │   ├── dosage-input.ts
+│   │   │   ├── dosage-record.ts
+│   │   │   ├── dosage-scores.ts
+│   │   │   └── dosage.ts
+│   │   ├── validity/
+│   │   │   └── validity.ts
+│   │   ├── variants/
+│   │   │   ├── classifications.ts
+│   │   │   ├── hgvs.ts
+│   │   │   ├── live-evidence.ts
+│   │   │   ├── sepio.ts
+│   │   │   └── variant-queries.ts
+│   │   ├── curation-query.ts
+│   │   └── curation-table.ts
+│   ├── index.ts
+│   └── refresh-worker.ts
+├── tests/
+│   ├── curations/
+│   │   ├── actionability-filters.test.ts
+│   │   ├── curations.test.ts
+│   │   └── sources.ts
+│   ├── fuzz/
+│   ├── integration/
+│   ├── prompts/
+│   ├── resources/
+│   ├── smoke/
+│   ├── store/
+│   │   ├── delimited-download.test.ts
+│   │   ├── gene-batch-plan.test.ts
+│   │   ├── mirror-store.test.ts
+│   │   ├── read-document.test.ts
+│   │   ├── refresh-worker.test.ts
+│   │   └── sqlite-runtime.test.ts
+│   ├── tools/
+│   └── variants/
+│       └── variant-contract.test.ts
+├── .dockerignore
+├── .env.example
+├── .gitattributes
+├── .gitignore
+├── .mcpbignore
+├── AGENTS.md
+├── biome.json
+├── bun.lock
+├── bunfig.toml
+├── CLAUDE.md
+├── devcheck.config.json
+├── Dockerfile
+├── LICENSE
+├── manifest.json
+├── mcp.json
+├── package.json
+├── plugin.json
+├── README.md
+├── server.json
+├── tsconfig.build.json
+├── tsconfig.json
+└── vitest.config.ts
+```
+
+_Note: This tree excludes files and directories matched by .gitignore and default patterns._

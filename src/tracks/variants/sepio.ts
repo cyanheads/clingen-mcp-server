@@ -83,6 +83,10 @@ export const assessmentSchema = z
   .describe('One criterion assessment from the live Evidence Repository.');
 export type Assessment = z.infer<typeof assessmentSchema>;
 
+function* itemsIn(lines: readonly unknown[]): Generator<unknown, void> {
+  for (const line of lines) yield* evidenceLine.parse(line).evidenceItem;
+}
+
 /** Returns undefined when the response identity or evidence graph is invalid. */
 export function parseSepio(
   value: unknown,
@@ -93,46 +97,50 @@ export function parseSepio(
     if (root.uuid.toLowerCase() !== uuid) return undefined;
     const assessments: Assessment[] = [];
 
-    function visit(lines: readonly unknown[], owner?: Assessment): void {
-      for (const line of lines) {
-        for (const raw of evidenceLine.parse(line).evidenceItem) {
-          const item = evidenceItem.parse(raw);
-          let current = owner;
-          if (item.type === 'CriterionAssessment') {
-            const found = assessment.parse(raw);
-            current = {
-              assessment_id: found.id,
-              criterion: found.criterion.label,
-              ...(found.criterion.defaultStrength && {
-                default_strength: found.criterion.defaultStrength.label,
-              }),
-              ...(found.strength && { strength: found.strength.label }),
-              outcome: found.statementOutcome.label,
-              contribution_dates: [],
-              comments: [],
-            };
-            assessments.push(current);
+    const stack: { items: Generator<unknown, void>; owner: Assessment | undefined }[] = [
+      { items: itemsIn(root.evidenceLine), owner: undefined },
+    ];
+    for (let frame = stack.at(-1); frame; frame = stack.at(-1)) {
+      const next = frame.items.next();
+      if (next.done) {
+        stack.pop();
+        continue;
+      }
+      const raw = next.value;
+      const item = evidenceItem.parse(raw);
+      let current = frame.owner;
+      if (item.type === 'CriterionAssessment') {
+        const found = assessment.parse(raw);
+        current = {
+          assessment_id: found.id,
+          criterion: found.criterion.label,
+          ...(found.criterion.defaultStrength && {
+            default_strength: found.criterion.defaultStrength.label,
+          }),
+          ...(found.strength && { strength: found.strength.label }),
+          outcome: found.statementOutcome.label,
+          contribution_dates: [],
+          comments: [],
+        };
+        assessments.push(current);
+      }
+      if (current) {
+        for (const entry of item.contribution ?? []) {
+          const identity = {
+            evidence_item_id: item.id ?? item['@id'] ?? null,
+            evidence_item_type: item.type,
+          };
+          if (entry.contributionDate)
+            current.contribution_dates.push({ ...identity, date: entry.contributionDate.date });
+          for (const comment of typeof entry.comments === 'string'
+            ? [entry.comments]
+            : (entry.comments ?? [])) {
+            current.comments.push({ ...identity, comment });
           }
-          if (current) {
-            for (const entry of item.contribution ?? []) {
-              const identity = {
-                evidence_item_id: item.id ?? item['@id'] ?? null,
-                evidence_item_type: item.type,
-              };
-              if (entry.contributionDate)
-                current.contribution_dates.push({ ...identity, date: entry.contributionDate.date });
-              for (const comment of typeof entry.comments === 'string'
-                ? [entry.comments]
-                : (entry.comments ?? [])) {
-                current.comments.push({ ...identity, comment });
-              }
-            }
-          }
-          if (item.evidenceLine) visit(item.evidenceLine, current);
         }
       }
+      if (item.evidenceLine) stack.push({ items: itemsIn(item.evidenceLine), owner: current });
     }
-    visit(root.evidenceLine);
     const caid = /^CAR:(CA\d+)$/.exec(root.variant?.id ?? '')?.[1] ?? null;
     const mondo = /^MONDO:\d{7}$/.test(root.condition?.id ?? '')
       ? (root.condition?.id ?? null)

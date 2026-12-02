@@ -123,12 +123,16 @@ const mirrorBody = (interpretation = summary) =>
 
 let directory: string;
 let classifications: string;
+let classificationHeaders: Record<string, string> | undefined;
 let liveTime = Date.now();
 const live = vi.fn<typeof fetch>();
 const download: typeof fetch = async (input) => {
   switch (String(input)) {
     case 'https://erepo.clinicalgenome.org/evrepo/api/summary/classifications/download?type=csv':
-      return new Response(classifications);
+      return new Response(
+        classifications,
+        classificationHeaders ? { headers: classificationHeaders } : undefined,
+      );
     case 'https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt':
       return new Response(
         'hgnc_id\tsymbol\tstatus\tprev_symbol\talias_symbol\tentrez_id\tomim_id\nHGNC:12345\tNEWGENE\tApproved\tOLDGENE\tALTGENE|SHARED\t123\t123456\nHGNC:23456\tOTHERGENE\tApproved\t\tSHARED\t\t\n',
@@ -141,6 +145,7 @@ const download: typeof fetch = async (input) => {
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'clingen-variants-'));
   classifications = mirrorBody();
+  classificationHeaders = undefined;
   configureStore([variantsCohort], { directory, fetch: download });
   live.mockReset().mockImplementation(async (input) => {
     throw new Error(`Unexpected live request ${input}`);
@@ -536,6 +541,116 @@ it('distinguishes a confirmed Registry miss from an unavailable resolution', asy
   );
 });
 
+it.each([' sample note', '\tmetadata', '\u0000', 'extra', 'AC'])(
+  'rejects an HGVS selector with suffix %j before consulting the Allele Registry',
+  async (suffix) => {
+    await seed();
+    live.mockImplementation(async () => Response.json({ '@id': '_:CA' }));
+    expectError(
+      await runToolContract(search, { hgvs: registryHgvs + suffix }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'clingen_list_reference',
+    );
+    expect(live).not.toHaveBeenCalled();
+  },
+);
+
+it('uses an exact HGVS match with the published protein annotation only from the mirror', async () => {
+  const hgvs = 'NM_012345.2(NEWGENE):c.12A>G (p.Lys4Arg)';
+  classifications = classifications.replace(alternateHgvs, hgvs);
+  await seed();
+  expect(await searchResult({ hgvs })).toMatchObject({
+    total: 1,
+    resolution: { resolved_via: 'mirror_hgvs' },
+  });
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('forwards standalone accessions, isoforms, uncertain positions and compound alleles verbatim', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async () => Response.json({ '@id': '_:CA' }));
+  for (const hgvs of [
+    'NC_000021.9:g.(?_34787801)_(35048958_?)del',
+    'LRG_199t1:c.[2376G>C];[3103del]',
+    'CM000674.2:g.102917087_102917088del',
+    'J02448.1:g.230A>G',
+    'ENST00000288602.10:c.740T>C',
+    'NC_000023.11(NM_004006.2):c.93+1G>T',
+    'P04637-2:p.(Arg175His)',
+  ]) {
+    const pending = searchResult({ hgvs });
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ items: [], resolution: { resolved_via: 'unresolved' } });
+    expect(new URL(String(live.mock.lastCall?.[0])).searchParams.get('hgvs')).toBe(hgvs);
+  }
+});
+
+it('retains the mirrored header if a complete-looking evidence body is incomplete in transit', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async () =>
+    Response.json(document(first), { headers: { 'content-length': '100000' } }),
+  );
+  const pending = runToolContract(detail, { uuids: [first] });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items).toMatchObject([
+    {
+      uuid: first,
+      found: true,
+      header_source: 'mirror',
+      criteria_source: 'unavailable',
+      reason: 'upstream_unavailable',
+    },
+  ]);
+});
+
+it('retains page counts and continuations after an oversized replacement snapshot', async () => {
+  await seed();
+  const query = { hgvs: exactHgvs, limit: 1 };
+  const page = await searchResult(query);
+  classificationHeaders = { 'content-length': String(129 * 1024 * 1024) };
+  classifications = mirrorBody('Replacement discussion');
+  expect(await refreshMirror()).toMatchObject({ status: 'partial', updated: [] });
+  const continued = await searchResult({ ...query, cursor: requireCursor(page.next_cursor) });
+  expect(continued.total).toBe(page.total);
+  expect(continued.items[0]?.uuid).toBe(second);
+  expect(continued.sources).toContainEqual(
+    expect.objectContaining({
+      id: 'classifications',
+      count: 3,
+      failure: 'invalid_snapshot',
+      generation: 1,
+    }),
+  );
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('reports oversized live evidence as invalid while retaining the published header', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async () =>
+    Response.json(document(first), { headers: { 'content-length': String(9 * 1024 * 1024) } }),
+  );
+  const pending = runToolContract(detail, { uuids: [first] });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items).toMatchObject([
+    {
+      uuid: first,
+      found: true,
+      header_source: 'mirror',
+      criteria_source: 'unavailable',
+      reason: 'invalid_response',
+    },
+  ]);
+  expect(live).toHaveBeenCalledOnce();
+});
+
 it('reports invalid inputs and an uninitialized mirror as recoverable tool errors', async () => {
   for (const input of [
     { gene: '' },
@@ -631,6 +746,13 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
                                 {
                                   type: 'SupportingObservation',
                                   contribution: [{ comments: 'Nested annotation.' }],
+                                },
+                                {
+                                  id: 'assessment-nested',
+                                  type: 'CriterionAssessment',
+                                  criterion: { label: 'PM2' },
+                                  statementOutcome: { label: 'Met' },
+                                  contribution: [{ comments: 'Belongs to the nested assessment.' }],
                                 },
                               ],
                             },
@@ -735,6 +857,19 @@ it('attributes nested evidence, preserves input order, deduplicates UUIDs and de
             evidence_item_id: null,
             evidence_item_type: 'SupportingObservation',
             comment: 'Nested annotation.',
+          },
+        ],
+      },
+      {
+        assessment_id: 'assessment-nested',
+        criterion: 'PM2',
+        outcome: 'Met',
+        contribution_dates: [],
+        comments: [
+          {
+            evidence_item_id: 'assessment-nested',
+            evidence_item_type: 'CriterionAssessment',
+            comment: 'Belongs to the nested assessment.',
           },
         ],
       },

@@ -48,6 +48,9 @@ coverage/
 *.log
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+/.mirror/
 logs/
 
 # =============================================================================

@@ -7,6 +7,7 @@ import {
   serviceUnavailable,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { DocumentReadError, readDocument } from '../../shared/read-document.js';
 import type { VariantHeader } from './classifications.js';
 import { type Assessment, parseSepio } from './sepio.js';
 import type { HgvsResolution } from './variant-queries.js';
@@ -25,10 +26,17 @@ const registryPacer = createPacer({
   maxQueueDepth: 40,
   cooldown: { baseMs: 500, maxMs: 3_000 },
 });
+const maxRegistryBytes = 2 * 1024 * 1024;
+const maxEvidenceBytes = 8 * 1024 * 1024;
 
 type FetchResult = { kind: 'response'; json: unknown } | { kind: 'not_found' | 'invalid_response' };
 
-function getJson(url: URL, pacer: typeof evidencePacer, signal: AbortSignal): Promise<FetchResult> {
+function getJson(
+  url: URL,
+  pacer: typeof evidencePacer,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<FetchResult> {
   return withRetry(
     ({ signal: attemptSignal }) =>
       pacer.run(
@@ -56,7 +64,7 @@ function getJson(url: URL, pacer: typeof evidencePacer, signal: AbortSignal): Pr
               await response.body?.cancel();
               return { kind: 'invalid_response' };
             }
-            const body = await response.text();
+            const body = await readDocument(response, maxBytes, deadline);
             try {
               const json: unknown = JSON.parse(body);
               return { kind: 'response', json };
@@ -68,6 +76,10 @@ function getJson(url: URL, pacer: typeof evidencePacer, signal: AbortSignal): Pr
             pacedSignal.throwIfAborted();
             if (deadline.aborted)
               throw new McpError(JsonRpcErrorCode.Timeout, 'ClinGen live endpoint timed out.');
+            if (error instanceof DocumentReadError) {
+              if (error.reason !== 'incomplete') return { kind: 'invalid_response' };
+              throw serviceUnavailable('ClinGen live endpoint returned an incomplete document.');
+            }
             if (error instanceof McpError) throw error;
             if (error instanceof TypeError)
               throw serviceUnavailable('Could not connect to the ClinGen live endpoint.');
@@ -92,7 +104,7 @@ export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<Hg
   const url = new URL('https://reg.clinicalgenome.org/allele');
   url.searchParams.set('hgvs', hgvs);
   try {
-    const response = await getJson(url, registryPacer, signal);
+    const response = await getJson(url, registryPacer, maxRegistryBytes, signal);
     if (response.kind === 'response') {
       const identity = z
         .object({ '@id': z.string(), errorType: z.never().optional() })
@@ -130,7 +142,7 @@ export async function criteria(uuid: string, signal: AbortSignal): Promise<Crite
     `https://erepo.clinicalgenome.org/evrepo/api/classification/${encodeURIComponent(uuid)}`,
   );
   try {
-    const response = await getJson(url, evidencePacer, signal);
+    const response = await getJson(url, evidencePacer, maxEvidenceBytes, signal);
     if (response.kind === 'not_found') return { kind: 'unavailable', reason: 'not_found_upstream' };
     const parsed = response.kind === 'response' ? parseSepio(response.json, uuid) : undefined;
     return parsed
