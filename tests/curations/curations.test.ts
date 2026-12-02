@@ -205,6 +205,99 @@ describe('gene validity', () => {
 });
 
 describe('dosage sensitivity', () => {
+  it('reports partial interval coverage when genes lack coordinates even on a mapped hit', async () => {
+    await populate();
+    const result = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 100,
+        end: 100,
+      }),
+      dosage.output,
+    );
+    expect(result).toMatchObject({
+      total: 1,
+      coverage_complete: false,
+      items: [{ gene: 'OLDALPHA' }],
+    });
+    expect(result.notices.join(' ')).toContain('lack coordinates');
+  });
+
+  it('checks region locations independently for each assembly', async () => {
+    bodies.dosage_web = sourceBodies.dosage_web.split('\n').slice(0, -1).join('\n');
+    bodies.dosage_gene_grch38 = sourceBodies.dosage_gene_grch38.split('\n').slice(0, -1).join('\n');
+    bodies.dosage_region_grch38 = sourceBodies.dosage_region_grch38.replace('chrX:200-250', 'tbd');
+    await populate();
+    for (const assembly of ['GRCh37', 'GRCh38'] as const) {
+      const result = success(
+        await runToolContract(dosage, {
+          mode: 'interval',
+          assembly,
+          chromosome: 'X',
+          start: 400,
+          end: 400,
+        }),
+        dosage.output,
+      );
+      expect(result.coverage_complete).toBe(assembly === 'GRCh37');
+      if (assembly === 'GRCh38') expect(result.notices.join(' ')).toContain('lack coordinates');
+    }
+  });
+
+  it('keeps mapped interval results when the web export is unavailable', async () => {
+    delete bodies.dosage_web;
+    await refreshMirror();
+    const result = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh37',
+        chromosome: 'X',
+        start: 300,
+        end: 300,
+      }),
+      dosage.output,
+    );
+    expect(result).toMatchObject({
+      total: 1,
+      coverage_complete: false,
+      items: [{ gene: 'OLDALPHA' }],
+    });
+    expect(result.notices.join(' ')).toContain('available membership sources');
+  });
+
+  it.each([{ hi_code: '5' }, { ts_code: 'Sufficient evidence' }])(
+    'rejects unknown dosage codes %o with the supported vocabulary',
+    async (score) => {
+      await populate();
+      const result = await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'], ...score });
+      failure(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'clingen_list_reference');
+      expect(result.structuredContent).toMatchObject({
+        error: { message: expect.stringContaining('0, 1, 2, 3, 30, 40, -1') },
+      });
+      expect(textContent(result)).toContain('0, 1, 2, 3, 30, 40, -1');
+    },
+  );
+
+  it('attributes a filtered-out overlap to the score filter', async () => {
+    await populate();
+    const result = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 200,
+        end: 200,
+        hi_code: '-1',
+      }),
+      dosage.output,
+    );
+    expect(result).toMatchObject({ total: 0, items: [] });
+    expect(result.notices.join(' ')).toContain('Curations match the interval selector');
+    expect(result.notices.join(' ')).not.toContain('dosage effect remains unknown');
+  });
+
   it.each([
     ['ambiguous NCBI ID', 'ALPHA', '20'],
     ['contradictory NCBI ID', 'ALPHA', '20'],
@@ -362,6 +455,26 @@ describe('dosage sensitivity', () => {
         },
       ],
     });
+    const decoded = Buffer.from(z.string().parse(first.next_cursor), 'base64url').toString('utf8');
+    const [version, binding] = z
+      .tuple([z.literal(1), z.string(), z.unknown()])
+      .parse(JSON.parse(decoded));
+    const pastEndCursor = Buffer.from(
+      JSON.stringify([version, binding, ['region', 'ISCA-9']]),
+    ).toString('base64url');
+    const pastEnd = success(
+      await runToolContract(dosage, { ...filters, cursor: pastEndCursor }),
+      dosage.output,
+    );
+    expect(pastEnd).toMatchObject({
+      total: 2,
+      items: [],
+      has_more: false,
+      next_cursor: null,
+      coverage_complete: false,
+    });
+    expect(pastEnd.notices.join(' ')).toContain('lack coordinates');
+    expect(pastEnd.notices.join(' ')).not.toContain('dosage effect remains unknown');
     failure(
       await runToolContract(dosage, {
         ...filters,
@@ -385,6 +498,35 @@ describe('dosage sensitivity', () => {
     expect(remapped).toMatchObject({
       limit: 500,
       items: [{ locations: [{ chromosome: 'chrX', start: 300, end: 400 }] }],
+    });
+  });
+
+  it('normalizes the published score alias in gene and interval mode', async () => {
+    await populate();
+    const gene = success(
+      await runToolContract(dosage, {
+        mode: 'gene',
+        genes: ['BETA'],
+        ts_code: 'Not yet evaluated',
+      }),
+      dosage.output,
+    );
+    const interval = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 200,
+        end: 200,
+        ts_code: ' -1 ',
+      }),
+      dosage.output,
+    );
+    expect(gene).toMatchObject({ total: 1, filters: { ts_code: '-1' }, items: [{ gene: 'BETA' }] });
+    expect(interval).toMatchObject({
+      total: 1,
+      filters: { ts_code: '-1' },
+      items: [{ isca_id: 'ISCA-1' }],
     });
   });
 
@@ -430,7 +572,7 @@ describe('dosage sensitivity', () => {
       }),
       dosage.output,
     );
-    expect(miss).toMatchObject({ total: 0, items: [], coverage_complete: true });
+    expect(miss).toMatchObject({ total: 0, items: [], coverage_complete: false });
     expect(miss.notices.join(' ')).toContain('dosage effect remains unknown');
   });
 });

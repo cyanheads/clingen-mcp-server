@@ -21,7 +21,7 @@ import {
   dosageChromosome,
   dosageRow,
 } from '../../../tracks/dosage/dosage-record.js';
-import { dosageCode } from '../../../tracks/dosage/dosage-scores.js';
+import { dosageCode, dosageScores } from '../../../tracks/dosage/dosage-scores.js';
 
 const name = 'clingen_get_dosage_sensitivity';
 const mode = z.enum(['gene', 'interval']);
@@ -40,6 +40,16 @@ const outputFilters = z.object({
 
 function invalidFilter(message: string): never {
   throw validationError(message, { reason: 'invalid_filter' });
+}
+
+function scoreFilter(field: 'hi_code' | 'ts_code', raw: string | undefined) {
+  if (raw === undefined) return;
+  const code = dosageCode(raw);
+  if (!dosageScores.some((score) => score.code === code))
+    invalidFilter(
+      `Use one of these codes for ${field}: ${dosageScores.map((score) => score.code).join(', ')}.`,
+    );
+  return code;
 }
 
 /** Query side of the dosage-sensitivity MCP tool. */
@@ -74,13 +84,18 @@ export const getDosageSensitivityTool = tool(name, {
       .describe('Matching curated genes and regions with locations and dosage evidence.'),
     filters: outputFilters.describe('The effective gene or interval filters.'),
     ...paginationOutput,
+    coverage_complete: z
+      .boolean()
+      .describe(
+        'Whether all required membership sources are available and, in interval mode, every curated entity has coordinates on the selected assembly.',
+      ),
     ...metadataShape,
   }),
   errors: [
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Mode selectors or coordinates are invalid.',
+      when: 'Mode selectors, coordinates, or dosage score codes are invalid.',
       recovery:
         'Use gene mode with HGNC symbols or IDs, or interval mode with an assembly, chromosome and ascending coordinates. Call clingen_list_reference with topic dosage_scores for valid scores.',
       thrownBy: 'service',
@@ -109,6 +124,8 @@ export const getDosageSensitivityTool = tool(name, {
     },
   ],
   handler(input) {
+    const hi = scoreFilter('hi_code', input.hi_code);
+    const ts = scoreFilter('ts_code', input.ts_code);
     return readView((view) => {
       const assembly = input.assembly ?? 'GRCh38';
       const chromosome = input.chromosome
@@ -116,8 +133,6 @@ export const getDosageSensitivityTool = tool(name, {
         : undefined;
       const { start, end } = input;
       const genes = input.genes ? geneSelectors(view, input.genes) : undefined;
-      const hi = input.hi_code ? dosageCode(input.hi_code) : undefined;
-      const ts = input.ts_code ? dosageCode(input.ts_code) : undefined;
       const [geneSource, regionSource, webSource, mondoSource] = dosageSources(assembly);
       const interval = input.mode === 'interval';
       const membership = interval ? [geneSource, regionSource] : [geneSource, webSource];
@@ -131,8 +146,6 @@ export const getDosageSensitivityTool = tool(name, {
           !chromosome ||
           start === undefined ||
           end === undefined ||
-          !Number.isSafeInteger(start) ||
-          !Number.isSafeInteger(end) ||
           start > end
         ) {
           invalidFilter(
@@ -205,11 +218,26 @@ export const getDosageSensitivityTool = tool(name, {
         .all(...where.bindings, ...(page.after ?? []), page.limit + 1);
       const hasMore = rows.length > page.limit;
       const last = rows[page.limit - 1];
-      const coverage = view.ready(membership) && (interval || view.ready(['hgnc']));
+      const sourcesReady = view.ready([...membership, interval ? webSource : 'hgnc']);
+      const unmapped =
+        interval &&
+        view.db
+          .prepare(
+            `SELECT 1 FROM dosage_entity d WHERE d.assembly = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM dosage_location l
+              WHERE l.assembly = d.assembly AND l.kind = d.kind AND l.entity_id = d.entity_id
+            ) LIMIT 1`,
+          )
+          .get(assembly) !== undefined;
       const notices = [...page.notices, ...(genes?.notices ?? [])];
-      if (!coverage)
+      if (!sourcesReady)
         notices.push(
           'Dosage coverage is partial. Counts reflect the available membership sources.',
+        );
+      if (unmapped)
+        notices.push(
+          'Dosage interval coverage is partial. Some ClinGen curations lack coordinates on this assembly and were skipped.',
         );
       if (!total) {
         const beforeScores = scoreSql.length
@@ -219,12 +247,12 @@ export const getDosageSensitivityTool = tool(name, {
           notices.push(
             `Curations match the ${interval ? 'interval' : 'gene'} selector. The requested ${[hi && 'hi_code', ts && 'ts_code'].filter(Boolean).join(' and ')} values do not occur in any single matching source assertion.`,
           );
-        if (interval) {
+        else if (interval) {
           notices.push(
             'No mapped ClinGen dosage curation in the available assembly sources matched. The dosage effect remains unknown.',
             'Check the assembly, broaden the interval, or call clingen_list_reference for score codes.',
           );
-        } else if (!beforeScores) {
+        } else {
           notices.push(
             'The selected genes have no matching records in the available dosage sources. Check the gene identifiers or call clingen_list_reference for score codes.',
           );
@@ -240,7 +268,7 @@ export const getDosageSensitivityTool = tool(name, {
           hasMore && last
             ? page.nextCursor([z.string().parse(last.kind), z.string().parse(last.entity_id)])
             : null,
-        coverage_complete: coverage,
+        coverage_complete: sourcesReady && !unmapped,
         notices,
         ...sourceMeta(view, sources),
       };

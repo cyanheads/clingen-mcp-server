@@ -210,19 +210,15 @@ type Entry = {
   evaluation_date: string | null;
 };
 
-/** Read selected assembly and web findings for canonical HGNC genes in one batch. */
-export function geneDosage(
-  db: SqlDb,
-  ids: readonly string[],
-  assembly: DosageAssembly = 'GRCh38',
-): Map<string, Entry[]> {
+/** Read GRCh38 and web findings for canonical HGNC genes in one batch. */
+export function geneDosage(db: SqlDb, ids: readonly string[]): Map<string, Entry[]> {
   const result = new Map<string, Entry[]>();
   if (!ids.length) return result;
   const bindings = ids.map(() => '?').join(',');
   for (const row of db
-    .prepare(`SELECT record_json FROM dosage_entity WHERE assembly = ?
+    .prepare(`SELECT record_json FROM dosage_entity WHERE assembly = 'GRCh38'
     AND hgnc_id IN (${bindings}) ORDER BY entity_id`)
-    .all(assembly, ...ids)) {
+    .all(...ids)) {
     const item = readDosageRecord(row);
     if (!item.hgnc_id) continue;
     result.set(
