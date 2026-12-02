@@ -4,9 +4,9 @@
   "version": "0.1.1",
   "description": "Query ClinGen expert-panel curations for gene validity, dosage sensitivity, clinical actionability, and variant pathogenicity via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "cyanheads",
+    "name": "Casey Hand",
     "email": "casey@caseyjhand.com",
-    "url": "https://github.com/cyanheads"
+    "url": "https://caseyjhand.com"
   },
   "homepage": "https://github.com/cyanheads/clingen-mcp-server#readme",
   "repository": "https://github.com/cyanheads/clingen-mcp-server",
@@ -25,6 +25,11 @@
     "clingen",
     "genetics",
     "clinical-genomics",
-    "gene-curation"
+    "gene-curation",
+    "bioinformatics",
+    "acmg",
+    "variant-classification",
+    "dosage-sensitivity",
+    "clinical-actionability"
   ]
 }

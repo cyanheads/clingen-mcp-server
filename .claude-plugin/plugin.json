@@ -25,7 +25,12 @@
     "clingen",
     "genetics",
     "clinical-genomics",
-    "gene-curation"
+    "gene-curation",
+    "bioinformatics",
+    "acmg",
+    "variant-classification",
+    "dosage-sensitivity",
+    "clinical-actionability"
   ],
   "mcpServers": {
     "clingen-mcp-server": {
