@@ -212,22 +212,16 @@ export function variants(
           },
     );
   }
-  if (filters.condition)
-    clauses.push(
-      filters.condition.startsWith('MONDO:')
-        ? {
-            field: 'condition',
-            sql: 'condition_id = ?',
-            args: [filters.condition],
-          }
-        : {
-            field: 'condition',
-            sql: 'uuid IN (SELECT uuid FROM variant_name WHERE variant_name MATCH ?)',
-            args: [
-              `condition : (${ftsTokens(filters.condition)}) OR title : (${ftsTokens(filters.condition)})`,
-            ],
-          },
-    );
+  if (filters.condition?.startsWith('MONDO:')) {
+    clauses.push({ field: 'condition', sql: 'condition_id = ?', args: [filters.condition] });
+  } else if (filters.condition) {
+    const tokens = ftsTokens(filters.condition);
+    clauses.push({
+      field: 'condition',
+      sql: 'uuid IN (SELECT uuid FROM variant_name WHERE variant_name MATCH ?)',
+      args: [`condition : (${tokens}) OR title : (${tokens})`],
+    });
+  }
   for (const [field, column, value] of [
     ['clinvar_variation_id', 'clinvar_id', filters.clinvar_variation_id],
     ['caid', 'caid', filters.caid],

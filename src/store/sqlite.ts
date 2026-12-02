@@ -29,24 +29,27 @@ const BunDatabase = process.versions.bun
     ).Database
   : undefined;
 
+function openNative(path: string, readOnly: boolean): RuntimeDatabase {
+  if (!BunDatabase) return new DatabaseSync(path, { readOnly });
+  const db = new BunDatabase(path, { readonly: readOnly, strict: true });
+  if (!readOnly) return db;
+
+  try {
+    db.prepare('PRAGMA schema_version').get();
+    return db;
+  } catch (error) {
+    db.close();
+    if (!(error instanceof Error) || !('code' in error) || error.code !== 'SQLITE_CANTOPEN')
+      throw error;
+    // Bun needs write access to create a missing WAL index. openSqlite enforces query_only.
+    return new BunDatabase(path, { readwrite: true, create: false, strict: true });
+  }
+}
+
 /** Open a native SQLite connection with foreign keys and a bounded lock wait. */
 export function openSqlite(path: string, readOnly = false): Connection {
-  let native = BunDatabase
-    ? new BunDatabase(path, { readonly: readOnly, strict: true })
-    : new DatabaseSync(path, { readOnly });
+  const native = openNative(path, readOnly);
   try {
-    if (BunDatabase && readOnly) {
-      try {
-        native.prepare('PRAGMA schema_version').get();
-      } catch (error) {
-        if (!(error instanceof Error) || !('code' in error) || error.code !== 'SQLITE_CANTOPEN')
-          throw error;
-        // Bun needs write access to create the WAL index beside a clean, closed database.
-        // Prohibit changes to the database itself before returning the handle.
-        native.close();
-        native = new BunDatabase(path, { readwrite: true, create: false, strict: true });
-      }
-    }
     if (readOnly) native.exec('PRAGMA query_only=ON');
     native.exec('PRAGMA busy_timeout = 5000');
     native.exec('PRAGMA foreign_keys = ON');
