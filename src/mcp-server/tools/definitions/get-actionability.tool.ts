@@ -14,12 +14,19 @@ import {
 } from '../../../shared/query.js';
 import { readView } from '../../../store/mirror-store.js';
 import { actionabilitySources } from '../../../tracks/actionability/actionability.js';
+import { actionabilityAssertions } from '../../../tracks/actionability/assertions.js';
 import { curationSchema } from '../../../tracks/actionability/curation.js';
+import { type Predicate, predicateWhere } from '../../../tracks/curation-query.js';
 
 const selectors = z.object({
   gene: optionalText.describe('HGNC symbol or HGNC ID.'),
-  condition: optionalText.describe('MONDO ID, six-digit OMIM ID, or words in the condition name.'),
+  condition: optionalText.describe(
+    'MONDO ID, six-digit OMIM ID, or words in the condition name. With consensus, text matches the subject’s disease name. To select a whole curation by identity, use curation_id.',
+  ),
   curation_id: optionalText.describe('ClinGen Actionability identifier, such as AC133.'),
+  consensus: optionalText.describe(
+    'Exact pair-level assertion from clingen_list_reference topic actionability_assertions.',
+  ),
   context: z
     .enum(['adult', 'pediatric', 'both'])
     .default('both')
@@ -30,16 +37,10 @@ const selectors = z.object({
     .describe('Include withdrawn curations when true. Defaults to false.'),
 });
 
-interface Predicate {
-  field: 'curation_id' | 'gene' | 'condition';
-  sql: string;
-  value: string[];
-}
-
 /** Read full curations with all pair-level consensus assertions and scoring groups. */
 export const getActionability = tool('clingen_get_actionability', {
   description:
-    'Find Adult or Pediatric clinical actionability curations by gene, condition or curation ID. Returns consensus for each subject–disease pair and the panel’s intervention scores.',
+    'Find Adult or Pediatric clinical actionability curations by gene, condition, curation ID or pair-level consensus. Returns consensus for each subject–disease pair and the panel’s intervention scores.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: selectors.extend({
     limit: z
@@ -52,7 +53,15 @@ export const getActionability = tool('clingen_get_actionability', {
   }),
   output: z.object({
     items: z
-      .array(curationSchema)
+      .array(
+        curationSchema
+          .extend({
+            report_url: z
+              .string()
+              .describe('Human-readable ClinGen report for this curation and working group.'),
+          })
+          .describe('Complete clinical actionability curation in one context.'),
+      )
       .describe('Full matching curations in descending release-date order.'),
     filters: selectors.describe('Working groups and selectors used to find matching curations.'),
     total: z
@@ -75,7 +84,8 @@ export const getActionability = tool('clingen_get_actionability', {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A selector is missing or malformed.',
-      recovery: 'Supply a gene, condition, or AC curation identifier.',
+      recovery:
+        'Supply a gene, condition, AC curation identifier or consensus from clingen_list_reference topic actionability_assertions.',
     },
     {
       reason: 'invalid_cursor',
@@ -100,14 +110,20 @@ export const getActionability = tool('clingen_get_actionability', {
   ],
   handler(input) {
     const { limit: requested, cursor, ...filters } = input;
-    if (!filters.gene && !filters.condition && !filters.curation_id)
-      throw validationError('Supply a gene, condition or curation ID.', {
+    if (!filters.gene && !filters.condition && !filters.curation_id && !filters.consensus)
+      throw validationError('Supply a gene, condition, curation ID or consensus.', {
         reason: 'invalid_filter',
       });
+    if (filters.consensus && !actionabilityAssertions.some(([code]) => code === filters.consensus))
+      throw validationError(
+        'Use an exact consensus from clingen_list_reference topic actionability_assertions.',
+        { reason: 'invalid_filter' },
+      );
     if (filters.curation_id && !/^AC\d+$/i.test(filters.curation_id))
       throw validationError('Use an AC identifier followed by digits.', {
         reason: 'invalid_filter',
       });
+    const curationId = filters.curation_id?.toUpperCase();
     const contexts =
       filters.context === 'both' ? (['adult', 'pediatric'] as const) : [filters.context];
     return readView((view) => {
@@ -127,22 +143,23 @@ export const getActionability = tool('clingen_get_actionability', {
           keyTypes: ['number', 'string', 'string'],
         },
       );
-      const common: string[] = [],
-        params: (string | number)[] = [];
-      if (filters.context !== 'both') {
-        common.push('c.context=?');
-        params.push(filters.context);
-      }
-      if (!filters.include_retracted) common.push('c.withdrawn=0');
-      const curations: Predicate[] = [];
-      if (filters.curation_id) {
-        curations.push({
-          field: 'curation_id',
+      const scope: Predicate[] = [];
+      if (filters.context !== 'both')
+        scope.push({ name: 'context', sql: 'c.context=?', bindings: [filters.context] });
+      const visible = [...scope];
+      if (!filters.include_retracted)
+        visible.push({ name: 'include_retracted', sql: 'c.withdrawn=0', bindings: [] });
+      const selected: Predicate[] = [];
+      if (curationId) {
+        selected.push({
+          name: 'curation_id',
           sql: 'c.doc=?',
-          value: [filters.curation_id.toUpperCase()],
+          bindings: [curationId],
         });
       }
       const pairs: Predicate[] = [];
+      if (filters.consensus)
+        pairs.push({ name: 'consensus', sql: 'p.consensus=?', bindings: [filters.consensus] });
       if (filters.gene) {
         const [resolved] = view.resolveGenes([filters.gene]);
         if (resolved && 'candidates' in resolved)
@@ -151,11 +168,12 @@ export const getActionability = tool('clingen_get_actionability', {
             candidates: resolved.candidates,
           });
         pairs.push({
-          field: 'gene',
+          name: 'gene',
           sql: '(p.hgnc=? OR p.gene=?)',
-          value: [resolved?.id ?? '', filters.gene],
+          bindings: [resolved?.id ?? '', filters.gene],
         });
       }
+      let conditionName = false;
       if (filters.condition) {
         const cond = filters.condition;
         if (/^MONDO:/i.test(cond) || /^\d{7}$/.test(cond)) {
@@ -164,9 +182,9 @@ export const getActionability = tool('clingen_get_actionability', {
               reason: 'invalid_filter',
             });
           pairs.push({
-            field: 'condition',
+            name: 'condition',
             sql: 'p.mondo=?',
-            value: [`MONDO:${cond.replace(/^MONDO:/i, '')}`],
+            bindings: [`MONDO:${cond.replace(/^MONDO:/i, '')}`],
           });
         } else if (/^OMIM:/i.test(cond) || /^\d+$/.test(cond)) {
           if (!/^(?:OMIM:)?\d{6}$/i.test(cond))
@@ -174,40 +192,59 @@ export const getActionability = tool('clingen_get_actionability', {
               reason: 'invalid_filter',
             });
           pairs.push({
-            field: 'condition',
+            name: 'condition',
             sql: 'p.omim=?',
-            value: [`OMIM:${cond.replace(/^OMIM:/i, '')}`],
+            bindings: [`OMIM:${cond.replace(/^OMIM:/i, '')}`],
           });
         } else {
           const tokens = ftsTokens(cond);
+          conditionName = true;
+          const nameQuery = filters.consensus
+            ? `disease:(${tokens})`
+            : `title:(${tokens}) OR disease:(${tokens})`;
           pairs.push({
-            field: 'condition',
+            name: 'condition',
             sql: 'p.rowid IN (SELECT rowid FROM action_names WHERE action_names MATCH ?)',
-            value: [`title:(${tokens}) OR disease:(${tokens})`],
+            bindings: [nameQuery],
           });
         }
       }
-      const pairPredicate = (selected: Predicate[]) =>
-        `EXISTS (SELECT 1 FROM action_pair p WHERE p.context=c.context AND p.doc=c.doc AND ${selected.map(({ sql }) => sql).join(' AND ')})`;
-      const where = (sql: string[]) => (sql.length ? `WHERE ${sql.join(' AND ')}` : '');
-      const predicates = [...common, ...curations.map(({ sql }) => sql)];
-      if (pairs.length) predicates.push(pairPredicate(pairs));
-      const searchParams = [...params, ...[...curations, ...pairs].flatMap(({ value }) => value)];
-      const total = Number(
-        view.db
-          .prepare(`SELECT count(*) AS n FROM action_curation c ${where(predicates)}`)
-          .get(...searchParams)?.n,
-      );
+      const pairPredicate = (filters: Predicate[]): Predicate => ({
+        name: filters.map(({ name }) => name).join(', '),
+        sql: `EXISTS (SELECT 1 FROM action_pair p WHERE p.context=c.context AND p.doc=c.doc AND ${filters.map(({ sql }) => sql).join(' AND ')})`,
+        bindings: filters.flatMap(({ bindings }) => bindings),
+      });
+      const selectors = pairs.length ? [...selected, pairPredicate(pairs)] : selected;
+      const predicates = [...visible, ...selectors];
+      const where = predicateWhere(predicates);
+      const total = z
+        .number()
+        .parse(
+          view.db
+            .prepare(`SELECT count(*) AS n FROM action_curation c ${where.sql}`)
+            .get(...where.bindings)?.n,
+        );
+      const hasMatch = (predicates: Predicate[]) => {
+        const { sql, bindings } = predicateWhere(predicates);
+        return (
+          view.db.prepare(`SELECT 1 FROM action_curation c ${sql} LIMIT 1`).get(...bindings) !==
+          undefined
+        );
+      };
       if (page.after) {
         const [stamp, context, doc] = page.after;
-        predicates.push('(c.stamp < ? OR (c.stamp = ? AND (c.context,c.doc) > (?,?)))');
-        searchParams.push(Number(stamp), Number(stamp), String(context), String(doc));
+        predicates.push({
+          name: 'cursor',
+          sql: 'c.stamp < ? OR (c.stamp = ? AND (c.context,c.doc) > (?,?))',
+          bindings: [Number(stamp), Number(stamp), String(context), String(doc)],
+        });
       }
+      const pageWhere = page.after ? predicateWhere(predicates) : where;
       const rows = view.db
         .prepare(
-          `SELECT data,stamp,context,doc FROM action_curation c ${where(predicates)} ORDER BY c.stamp DESC,c.context,c.doc LIMIT ?`,
+          `SELECT data,stamp,context,doc FROM action_curation c ${pageWhere.sql} ORDER BY c.stamp DESC,c.context,c.doc LIMIT ?`,
         )
-        .all(...searchParams, page.limit + 1);
+        .all(...pageWhere.bindings, page.limit + 1);
       const has_more = rows.length > page.limit;
       if (has_more) rows.pop();
       const end = rows.at(-1);
@@ -217,29 +254,51 @@ export const getActionability = tool('clingen_get_actionability', {
           'Partial coverage. The total counts curations in the available working-group summaries.',
         );
       }
-      if (total === 0) {
-        const missing = [
-          ...curations,
-          ...pairs.map((pair) => ({ ...pair, sql: pairPredicate([pair]) })),
-        ]
-          .filter(
-            ({ sql, value }) =>
-              view.db
-                .prepare(`SELECT 1 FROM action_curation c ${where([...common, sql])} LIMIT 1`)
-                .get(...params, ...value) === undefined,
-          )
-          .map(({ field }) => field);
+      if (filters.consensus && !contexts.every((c) => view.ready([`consensus_${c}`]))) {
+        notices.push(
+          'Partial consensus coverage. Only pairs with a published assertion in the available consensus files can match.',
+        );
+      }
+      if (
+        total === 0 &&
+        curationId &&
+        !filters.include_retracted &&
+        hasMatch([
+          ...scope,
+          { name: 'include_retracted', sql: 'c.withdrawn=1', bindings: [] },
+          ...selectors,
+        ])
+      ) {
+        notices.push(
+          `${curationId} was retracted. Set include_retracted to true to retrieve the matching curation.`,
+        );
+      } else if (total === 0) {
+        const missing = [...selected, ...pairs.map((pair) => pairPredicate([pair]))]
+          .filter((predicate) => !hasMatch([...visible, predicate]))
+          .map(({ name }) => name);
         notices.push(
           missing.length
             ? `Filters with no matches in the available summaries: ${missing.join(', ')}.`
             : 'The selected filters have no matches in combination in the available summaries.',
         );
+        if (filters.consensus && conditionName) {
+          notices.push(
+            'With a consensus filter, use the subject’s disease name, or select the curation directly with curation_id.',
+          );
+        }
         notices.push(
           'Relax a filter in clingen_get_actionability, search context both, or include retracted curations by setting include_retracted to true.',
         );
       }
       return {
-        items: rows.map((r) => curationSchema.parse(JSON.parse(String(r.data)))),
+        items: rows.map((r) => {
+          const curation = curationSchema.parse(JSON.parse(String(r.data)));
+          const group = curation.context === 'adult' ? 'Adult' : 'Pediatric';
+          return {
+            ...curation,
+            report_url: `https://actionability.clinicalgenome.org/ac/${group}/ui/stg2SummaryRpt?doc=${encodeURIComponent(curation.curation_id)}`,
+          };
+        }),
         filters,
         total,
         limit: page.limit,

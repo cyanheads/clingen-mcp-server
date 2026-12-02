@@ -22,6 +22,10 @@ beforeEach(async () => {
       const url = String(input);
       const source = Object.entries(sourceUrls).find(([, value]) => url === value)?.[0];
       if (source === 'actionability_pediatric') return new Response(null, { status: 404 });
+      if (source === 'consensus_adult')
+        return new Response(
+          sourceBodies.consensus_adult.replace('\tStrong\t', '\tStrong Actionability\t'),
+        );
       if (source && Object.hasOwn(sourceBodies, source))
         return new Response(sourceBodies[source as keyof typeof sourceBodies]);
       throw new Error(`Unexpected fixture request: ${url}`);
@@ -63,6 +67,48 @@ it('explains an empty intersection when the individual selectors match different
     'The selected filters have no matches in combination in the available summaries.',
     expect.stringContaining('include_retracted'),
   ]);
+});
+
+it('preserves every subject when gene and disease select one pair', async () => {
+  const result = await search({ gene: 'ALPHA', condition: 'MONDO:0000001', context: 'adult' });
+  expect(result.items[0]?.subjects.map(({ gene }) => gene)).toEqual(['OLDALPHA', 'BETA']);
+});
+
+it('selects consensus on the same pair and emits a working-group report URL', async () => {
+  const filters = { consensus: 'Strong Actionability', context: 'adult' };
+  const result = await search(filters);
+  expect(result).toMatchObject({
+    total: 1,
+    filters,
+    items: [
+      {
+        curation_id: 'AC10',
+        report_url: 'https://actionability.clinicalgenome.org/ac/Adult/ui/stg2SummaryRpt?doc=AC10',
+      },
+    ],
+  });
+  expect(result.items[0]?.subjects).toHaveLength(2);
+  expect((await search({ ...filters, gene: 'BETA' })).total).toBe(0);
+  expect((await search({ ...filters, condition: 'MONDO:0000002' })).total).toBe(0);
+  expect((await search({ ...filters, condition: 'Alpha disorder' })).total).toBe(1);
+  const title = { context: 'adult', condition: 'Combined disorder review', gene: 'ALPHA' };
+  expect((await search(title)).total).toBe(1);
+  const byTitle = await search({ ...title, consensus: filters.consensus });
+  expect(byTitle.total).toBe(0);
+  expect(byTitle.notices).toContain(
+    'With a consensus filter, use the subject’s disease name, or select the curation directly with curation_id.',
+  );
+  const invalid = await runToolContract(getActionability, { consensus: 'unknown' });
+  expect(invalid.isError).toBe(true);
+  expect(JSON.stringify(invalid.content)).toContain('actionability_assertions');
+});
+
+it('identifies a withdrawn match only when the requested selectors reach it', async () => {
+  const withdrawn = await search({ curation_id: 'AC11', context: 'adult' });
+  expect(withdrawn.notices.join(' ')).toMatch(/AC11.*retracted.*include_retracted/);
+  expect((await search({ curation_id: 'AC99', context: 'adult' })).notices.join(' ')).not.toContain(
+    'was retracted',
+  );
 });
 
 it('keeps a clamped page and a terminal page distinct from an empty search', async () => {

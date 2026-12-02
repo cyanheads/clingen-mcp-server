@@ -3,6 +3,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { attribution, disclaimer, metadataShape, sourceMeta } from '../../../shared/query.js';
 import { readView } from '../../../store/mirror-store.js';
+import { actionabilityAssertions } from '../../../tracks/actionability/assertions.js';
 import { dosageScores } from '../../../tracks/dosage/dosage-scores.js';
 import {
   validityClassifications,
@@ -50,19 +51,6 @@ const entry = z
       .describe('Triplosensitivity label used on the ClinGen site, when defined.'),
   })
   .describe('One vocabulary definition, panel count or attribution entry.');
-const assertions = [
-  [
-    'Definitive Actionability',
-    'The panel assigned its definitive clinical actionability classification.',
-  ],
-  ['Strong Actionability', 'The panel assigned strong clinical actionability.'],
-  ['Moderate Actionability', 'The panel assigned moderate clinical actionability.'],
-  ['Limited Actionability', 'The panel assigned limited clinical actionability.'],
-  ['Assertion Pending', 'The panel has yet to finalize its consensus.'],
-  ['N/A - Insufficient evidence: early rule-out', 'Insufficient evidence at initial review.'],
-  ['N/A - Insufficient evidence: expert review', 'Insufficient evidence at expert review.'],
-  ['No Assertion: scoring group absence', 'No scoring group supplied an assertion.'],
-] as const;
 const scores = [
   ['severity', 'Severity of the health outcome, scored 0 to 3.'],
   [
@@ -150,7 +138,7 @@ export const listReference = tool('clingen_list_reference', {
               ? criteria
               : topic === 'actionability_scores'
                 ? scores
-                : assertions;
+                : actionabilityAssertions;
           entries = values.map(([code, label]) => ({ code, label }));
           break;
         }
