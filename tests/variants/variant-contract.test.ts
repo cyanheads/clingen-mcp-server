@@ -448,43 +448,60 @@ it('reports an upstream timeout as unavailable evidence with and without a mirro
   ]);
 });
 
-it('paginates a result above the 500-row cap without losing the final row', async () => {
-  const rows = Array.from({ length: 498 }, (_, offset) => {
-    const uuid = `12345678-abcd-4000-8001-${String(offset).padStart(12, '0')}`;
-    return [
-      '',
-      '12345',
-      'CA123',
-      '',
-      'NEWGENE',
-      'Example cardiac disorder',
-      'MONDO:0001234',
-      '',
-      'Pathogenic',
-      '',
-      '',
-      '',
-      '',
-      'Example Cardiac VCEP',
-      '',
-      '',
-      '2025-02-01',
-      '',
-      report + uuid,
-      uuid,
-    ];
-  });
-  classifications = `${mirrorBody()}\n${tsv(rows)}`;
-  expect((await refreshMirror()).updated).toEqual(['classifications', 'hgnc']);
-  const query = { caid: 'CA123', limit: 501 };
-  const page = await searchResult(query);
-  expect(page).toMatchObject({ total: 501, limit: 500, has_more: true });
-  expect(page.items).toHaveLength(500);
-  expect(page.items.at(-1)?.uuid).toBe('12345678-abcd-4000-8001-000000000497');
-  const end = await searchResult({ ...query, cursor: requireCursor(page.next_cursor) });
-  expect(end).toMatchObject({ total: 501, has_more: false, next_cursor: null });
-  expect(end.items.map(({ uuid }) => uuid)).toEqual([third]);
-});
+it.each(['caid', 'protein HGVS'] as const)(
+  'paginates a %s result above the 500-row cap without losing the final row',
+  async (selector) => {
+    const rows = Array.from({ length: 498 }, (_, offset) => {
+      const uuid = `12345678-abcd-4000-8001-${String(offset).padStart(12, '0')}`;
+      return [
+        '',
+        '12345',
+        'CA123',
+        '',
+        'NEWGENE',
+        'Example cardiac disorder',
+        'MONDO:0001234',
+        '',
+        'Pathogenic',
+        '',
+        '',
+        '',
+        '',
+        'Example Cardiac VCEP',
+        '',
+        '',
+        '2025-02-01',
+        '',
+        report + uuid,
+        uuid,
+      ];
+    });
+    classifications = `${mirrorBody()}\n${tsv(rows)}`;
+    expect((await refreshMirror()).updated).toEqual(['classifications', 'hgnc']);
+    if (selector === 'protein HGVS') {
+      useLiveClock();
+      live.mockImplementation(async () =>
+        Response.json({
+          '@id': 'http://reg.genome.network/allele/PA254256',
+          externalRecords: { ClinVarVariations: [{ variationId: 12345 }] },
+        }),
+      );
+    }
+    const query =
+      selector === 'caid'
+        ? { caid: 'CA123', limit: 501 }
+        : { hgvs: 'NP_000305.3:p.Glu256Ter', limit: 501 };
+    const page = await searchResult(query);
+    expect(page).toMatchObject({ total: 501, limit: 500, has_more: true });
+    expect(page.items).toHaveLength(500);
+    expect(page.items.at(-1)?.uuid).toBe('12345678-abcd-4000-8001-000000000497');
+    const continuation = searchResult({ ...query, cursor: requireCursor(page.next_cursor) });
+    if (selector === 'protein HGVS') await vi.runAllTimersAsync();
+    const end = await continuation;
+    expect(end).toMatchObject({ total: 501, has_more: false, next_cursor: null });
+    expect(end.items.map(({ uuid }) => uuid)).toEqual([third]);
+  },
+);
 
 it('propagates caller cancellation instead of returning partial evidence', async () => {
   await seed();
@@ -614,7 +631,12 @@ it('resolves an exact index miss via the Registry, encodes HGVS and rechecks the
   await seed();
   useLiveClock();
   live
-    .mockResolvedValueOnce(Response.json({ '@id': 'http://reg.genome.network/allele/CA123' }))
+    .mockResolvedValueOnce(
+      Response.json({
+        '@id': 'http://reg.genome.network/allele/CA123',
+        externalRecords: { ClinVarVariations: [{ variationId: 99999 }] },
+      }),
+    )
     .mockResolvedValueOnce(Response.json({ '@id': 'http://reg.genome.network/allele/CA456' }));
   const query = { hgvs: registryHgvs, caid: 'CA123', limit: 1 };
   const page = await searchResult(query);
@@ -665,19 +687,169 @@ it('distinguishes a confirmed Registry miss from an unavailable resolution', asy
   );
 });
 
-it('reports a confirmed Registry protein identity with nucleotide search guidance', async () => {
+it('joins protein Registry links and binds their normalized set to the cursor', async () => {
+  classifications = classifications.replace(
+    '"Earlier assertion"\t"12345"',
+    '"Earlier assertion"\t"23456"',
+  );
   await seed();
   useLiveClock();
-  live.mockResolvedValueOnce(
-    Response.json({ '@id': 'http://reg.genome.network/allele/PA254256', type: 'amino-acid' }),
+  const hgvs = 'NP_000305.3:p.Glu256Ter';
+  const reply = (variationIds: unknown[]) =>
+    Response.json({
+      '@id': 'http://reg.genome.network/allele/PA254256',
+      type: 'amino-acid',
+      externalRecords: {
+        ClinVarVariations: variationIds.map((variationId) => ({ variationId })),
+      },
+    });
+  live
+    .mockResolvedValueOnce(reply([23456, 12345, 23456, 99999, 0, '1', null]))
+    .mockResolvedValueOnce(reply([99999, 12345, 23456]))
+    .mockResolvedValueOnce(reply([12345, 23456, 99999]))
+    .mockResolvedValueOnce(reply([23456, 12345, 88888]))
+    .mockResolvedValueOnce(reply([12345, 23456, 99999]))
+    .mockResolvedValueOnce(reply([12345, 23456]))
+    .mockResolvedValueOnce(reply([12345, 23456]))
+    .mockResolvedValueOnce(reply([99999]));
+
+  const page = await searchResult({ hgvs, limit: 1 });
+  expect(page).toMatchObject({
+    total: 3,
+    items: [{ uuid: first }],
+    has_more: true,
+    resolution: {
+      resolved_via: 'allele_registry_protein',
+      protein_allele: 'PA254256',
+      clinvar_variation_ids: ['12345', '23456', '99999'],
+    },
+  });
+  expect(page.notices).toContain(
+    'Matches are nucleotide classifications linked by ClinVar to the protein change.',
   );
-  const pending = runToolContract(search, { hgvs: 'NP_000305.3:p.Glu256Ter' });
+  expect(live).toHaveBeenCalledTimes(1);
+
+  const continuation = searchResult({ hgvs, limit: 1, cursor: requireCursor(page.next_cursor) });
   await vi.runAllTimersAsync();
-  const result = await pending;
-  expectError(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'nucleotide HGVS');
-  expect(onlyText(result)).toContain('CAid or ClinVar Variation ID');
+  const next = await continuation;
+  expect(next).toMatchObject({ total: 3, items: [{ uuid: second }] });
+  const lastCall = searchResult({ hgvs, limit: 1, cursor: requireCursor(next.next_cursor) });
+  await vi.runAllTimersAsync();
+  expect(await lastCall).toMatchObject({
+    total: 3,
+    items: [{ uuid: third }],
+    has_more: false,
+    next_cursor: null,
+  });
+  const changed = runToolContract(search, { hgvs, cursor: requireCursor(page.next_cursor) });
+  await vi.runAllTimersAsync();
+  expectError(
+    await changed,
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+
+  const [version, binding] = JSON.parse(
+    Buffer.from(requireCursor(page.next_cursor), 'base64url').toString('utf8'),
+  );
+  const pastEnd = Buffer.from(JSON.stringify([version, binding, ['2024-02-01', third]])).toString(
+    'base64url',
+  );
+  const exhausted = searchResult({ hgvs, cursor: pastEnd });
+  await vi.runAllTimersAsync();
+  expect(await exhausted).toMatchObject({ total: 3, items: [], next_cursor: null });
+
+  const intersection = searchResult({ hgvs, clinvar_variation_id: '23456', limit: 501 });
+  await vi.runAllTimersAsync();
+  expect(await intersection).toMatchObject({ total: 1, items: [{ uuid: third }], limit: 500 });
+  const disjoint = searchResult({ hgvs, clinvar_variation_id: '99999' });
+  await vi.runAllTimersAsync();
+  expect(await disjoint).toMatchObject({ total: 0, items: [], next_cursor: null });
+  const noRows = searchResult({ hgvs });
+  await vi.runAllTimersAsync();
+  expect(await noRows).toMatchObject({
+    total: 0,
+    items: [],
+    empty_filters: ['hgvs'],
+    resolution: { resolved_via: 'allele_registry_protein', clinvar_variation_ids: ['99999'] },
+  });
+  expectError(
+    await runToolContract(search, { hgvs: `${hgvs} note` }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_filter',
+    'accepted selector forms',
+  );
+  expect(live).toHaveBeenCalledTimes(8);
+});
+
+it('rechecks exact HGVS after the Registry reply', async () => {
+  await seed();
+  useLiveClock();
+  const hgvs = 'NP_000305.3:p.Glu256Ter';
+  live.mockImplementationOnce(async () => {
+    classifications = classifications.replace(alternateHgvs, hgvs);
+    expect((await refreshMirror()).updated).toContain('classifications');
+    return Response.json({
+      '@id': 'http://reg.genome.network/allele/PA254256',
+      externalRecords: { ClinVarVariations: [{ variationId: 99999 }] },
+    });
+  });
+  expect(await searchResult({ hgvs })).toMatchObject({
+    total: 1,
+    items: [{ uuid: first }],
+    resolution: { resolved_via: 'mirror_hgvs' },
+  });
   expect(live).toHaveBeenCalledTimes(1);
 });
+
+it('cancels the Registry lookup without retrying or returning a page', async () => {
+  await seed();
+  useLiveClock();
+  const caller = new AbortController();
+  live.mockImplementationOnce(async (_input, init) => {
+    caller.abort();
+    init?.signal?.throwIfAborted();
+    throw new Error('Expected cancellation to reach the fetch signal');
+  });
+  const result = await runToolContract(
+    search,
+    { hgvs: 'NP_000305.3:p.Glu256Ter' },
+    { context: { signal: caller.signal } },
+  );
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  expect(onlyText(result)).toMatch(/cancel|abort/i);
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  undefined,
+  { ClinVarVariations: { variationId: 12345 } },
+  { ClinVarVariations: [null, { variationId: -1 }] },
+])(
+  'reports a confirmed Registry protein identity without usable links (%j) with nucleotide search guidance',
+  async (externalRecords) => {
+    await seed();
+    useLiveClock();
+    live.mockResolvedValueOnce(
+      Response.json({
+        '@id': 'http://reg.genome.network/allele/PA254256',
+        type: 'amino-acid',
+        externalRecords,
+      }),
+    );
+    const pending = runToolContract(search, { hgvs: 'NP_000305.3:p.Glu256Ter' });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expectError(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'nucleotide HGVS');
+    expect(onlyText(result)).toMatch(/PA254256.*no usable ClinVar Variation IDs/);
+    expect(onlyText(result)).toContain('CAid or ClinVar Variation ID');
+    expect(live).toHaveBeenCalledTimes(1);
+  },
+);
 
 it('reports a typed Registry 400 as an HGVS input error without retrying', async () => {
   await seed();

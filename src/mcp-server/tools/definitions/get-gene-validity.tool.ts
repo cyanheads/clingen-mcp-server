@@ -12,6 +12,8 @@ import {
 import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import {
   countCuration,
+  geneDiagnostics,
+  geneResolutions,
   geneSelectors,
   normalizeMondoAlias,
   type Predicate,
@@ -46,13 +48,19 @@ const selectors = {
   gcep: optionalText.describe(
     'Exact Gene Curation Expert Panel name from clingen_list_reference with topic gceps. Case-insensitive.',
   ),
+  classified_since: z.iso
+    .date()
+    .optional()
+    .describe('Earliest classification date, inclusive from midnight UTC. Use YYYY-MM-DD.'),
 };
 const outputFilters = z.object({
   genes: z.array(z.string()).optional().describe('Normalized gene filters.'),
+  gene_resolutions: geneResolutions,
   disease: z.string().optional().describe('Effective MONDO or literal name filter.'),
   classification: z.string().optional().describe('Effective validity classification.'),
   moi: z.string().optional().describe('Effective mode-of-inheritance code.'),
   gcep: z.string().optional().describe('Effective exact panel name.'),
+  classified_since: selectors.classified_since,
 });
 const guidance =
   'Relax the unmatched filters in clingen_get_gene_validity or check classifications, MOI codes and GCEPs with clingen_list_reference.';
@@ -60,7 +68,7 @@ const guidance =
 /** Query side of the gene-validity MCP tool. */
 export const getGeneValidityTool = tool(name, {
   description:
-    'Find published ClinGen gene–disease validity assertions by gene, disease, classification, inheritance or exact panel. Use report URLs for assertion evidence and scores.',
+    'Find published ClinGen gene–disease validity assertions by gene, disease, classification, inheritance, exact panel or classification date. Use report URLs for assertion evidence and scores.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -118,7 +126,8 @@ export const getGeneValidityTool = tool(name, {
       const moiInput = input.moi?.toUpperCase();
       const moi = moiInput && (moiLabels.get(moiInput) ?? moiInput);
       const gcep = input.gcep?.toLowerCase();
-      const filters = { genes: genes?.genes, disease, classification, moi, gcep };
+      const { classified_since } = input;
+      const filters = { genes: genes?.genes, disease, classification, moi, gcep, classified_since };
       const predicates: Predicate[] = [];
       if (genes) {
         const terms: string[] = [];
@@ -164,6 +173,13 @@ export const getGeneValidityTool = tool(name, {
         predicates.push({ name: 'moi', sql: 'moi_key = ?', bindings: [moi.toLowerCase()] });
       }
       if (gcep) predicates.push({ name: 'gcep', sql: 'gcep_key = ?', bindings: [gcep] });
+      if (classified_since !== undefined) {
+        predicates.push({
+          name: 'classified_since',
+          sql: 'date_key >= ?',
+          bindings: [`${classified_since}T00:00:00.000Z`],
+        });
+      }
       if (!predicates.length)
         throw validationError('Supply at least one validity filter.', { reason: 'invalid_filter' });
       if (!view.ready(['validity']))
@@ -187,9 +203,18 @@ export const getGeneValidityTool = tool(name, {
       const items = rows.slice(0, page.limit).map((row) => validityRow.parse(row));
       const last = rows[page.limit - 1];
       const coverage = !genes || view.ready(['hgnc']);
+      const diagnostics = genes
+        ? geneDiagnostics(view.db, genes, coverage, {
+            sql: `CASE WHEN substr(wanted.value, 1, 5) = 'HGNC:' THEN EXISTS (
+              SELECT 1 FROM validity_assertion WHERE hgnc_id = wanted.value
+            ) ELSE EXISTS (
+              SELECT 1 FROM validity_assertion WHERE gene_key = lower(wanted.value)
+            ) END`,
+          })
+        : undefined;
       const notices = [
         ...page.notices,
-        ...(genes?.notices ?? []),
+        ...(diagnostics?.notices ?? []),
         'Scores and evidence are on the linked assertion report.',
       ];
       if (!coverage) notices.push('HGNC is unavailable. Results may omit matches to gene aliases.');
@@ -202,7 +227,7 @@ export const getGeneValidityTool = tool(name, {
         );
       return {
         items,
-        filters,
+        filters: { ...filters, gene_resolutions: diagnostics?.details },
         total,
         limit: page.limit,
         has_more: hasMore,

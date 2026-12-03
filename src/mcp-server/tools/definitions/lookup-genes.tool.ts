@@ -187,7 +187,9 @@ export const lookupGenes = tool('clingen_lookup_genes', {
         ? readContainingRegions(
             view.db,
             'GRCh38',
-            Array.from(dosages.values(), ({ entityId }) => entityId),
+            [...dosages.values()].flatMap(({ mappedEntityId }) =>
+              mappedEntityId ? [mappedEntityId] : [],
+            ),
           )
         : null;
       const actions = new Map<string, z.infer<typeof action>[]>();
@@ -239,7 +241,8 @@ export const lookupGenes = tool('clingen_lookup_genes', {
             ...coverage(d?.assertions.length ?? 0, ready.dosage),
             assembly: 'GRCh38' as const,
             assertions: d?.assertions ?? [],
-            containing_regions: containing ? ((d && containing.get(d.entityId)) ?? []) : null,
+            containing_regions:
+              containing && d?.mappedEntityId ? (containing.get(d.mappedEntityId) ?? []) : null,
           },
           actionability: { ...coverage(a.length, ready.actionability), pairs: a },
           variants: {

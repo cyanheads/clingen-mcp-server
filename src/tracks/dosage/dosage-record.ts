@@ -102,12 +102,12 @@ export const containingRegion = z
   })
   .describe('One curated region that fully contains a mapped gene location.');
 
-/** Distinguish a confirmed empty containment result from unavailable coordinate feeds. */
+/** Distinguish an empty containment result from a check that lacks coordinates. */
 export const containingRegions = z
   .array(containingRegion)
   .nullable()
   .describe(
-    'Curated regions that fully contain a gene location, or null when either assembly coordinate feed is unavailable. Scores describe the regions.',
+    'Curated regions that fully contain a gene location, or null if the gene lacks a mapped location or a coordinate feed is unavailable. Scores describe the regions.',
   );
 
 const unmappedScore = z

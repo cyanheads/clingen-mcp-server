@@ -52,21 +52,44 @@ export function geneChoicesText(choices: readonly GeneIdentity[]) {
   return choices.map(({ id, symbol }) => `${symbol} (${id})`).join(', ');
 }
 
+/** Resolve each supplied selector independently of curation filters and paging. */
+export const geneResolutions = z
+  .array(
+    z
+      .object({
+        input: z.string().describe('Gene identifier supplied for this position in the batch.'),
+        status: z
+          .enum(['resolved', 'ambiguous', 'source_match', 'unmatched', 'coverage_incomplete'])
+          .describe(
+            'Unique or ambiguous HGNC identity, a ClinGen-only match, no match, or a miss with incomplete source coverage.',
+          ),
+        hgnc_id: z.string().nullable().describe('Unique HGNC identifier if resolved.'),
+        symbol: z.string().nullable().describe('Approved HGNC symbol if resolved.'),
+      })
+      .describe('Resolution of one gene selector.'),
+  )
+  .optional()
+  .describe('Gene selector resolutions in input order, including duplicate inputs.');
+
 /** Normalize gene selectors, keeping unknown symbols available to the source-symbol indexes. */
 export function geneSelectors(view: ReadView, inputs: string[]) {
-  const genes = inputs.map((value) => {
-    const gene = value.trim().toUpperCase();
-    if (/^(?:HGNC:)?\d+$/.test(gene)) return gene.replace(/^(?:HGNC:)?0*(\d+)$/, 'HGNC:$1');
+  const selected = inputs.map((input) => {
+    const gene = input.trim().toUpperCase();
+    if (/^(?:HGNC:)?\d+$/.test(gene))
+      return { input, gene: gene.replace(/^(?:HGNC:)?0*(\d+)$/, 'HGNC:$1') };
     if (!/^[A-Z][A-Z0-9._@-]*$/.test(gene))
       throw validationError('Provide an HGNC symbol or ID.', { reason: 'invalid_filter' });
-    return gene;
+    return { input, gene };
   });
+  const genes = selected.map(({ gene }) => gene);
   const resolved = view.resolveGenes(genes);
   const ids = new Set<string>();
   const symbols = new Set<string>();
+  const unresolved = new Set<string>();
   const notices: string[] = [];
   for (const [index, gene] of genes.entries()) {
     const match = resolved[index];
+    if (match === null) unresolved.add(gene);
     if (match && 'candidates' in match) {
       notices.push(
         `Ambiguous gene symbol ${gene}. Retry by HGNC ID: ${geneChoicesText(match.candidates)}.`,
@@ -75,7 +98,45 @@ export function geneSelectors(view: ReadView, inputs: string[]) {
     else if (match) ids.add(match.id);
     else symbols.add(gene.toLowerCase());
   }
-  return { genes, ids: [...ids], symbols: [...symbols], notices };
+  return { genes, ids: [...ids], symbols: [...symbols], notices, resolved, selected, unresolved };
+}
+
+/** Diagnose unresolved selectors against the tool's indexed ClinGen membership, in one batch. */
+export function geneDiagnostics(
+  db: SqlDb,
+  selection: ReturnType<typeof geneSelectors>,
+  complete: boolean,
+  sourceMatch: { sql: string; bindings?: string[] },
+) {
+  const matches = selection.unresolved.size
+    ? new Set(
+        db
+          .prepare(`SELECT wanted.value AS gene FROM json_each(?) wanted WHERE ${sourceMatch.sql}`)
+          .all(JSON.stringify([...selection.unresolved]), ...(sourceMatch.bindings ?? []))
+          .map((row) => z.string().parse(row.gene)),
+      )
+    : new Set<string>();
+  const misses = selection.unresolved.difference(matches);
+  const notices = [...selection.notices];
+  if (misses.size) {
+    const subject = [...misses].join(', ');
+    notices.push(
+      complete
+        ? `No HGNC gene or ClinGen record matches: ${subject}.`
+        : `No match in the available HGNC and ClinGen sources: ${subject}. Source coverage is incomplete.`,
+    );
+  }
+  const missStatus = complete ? 'unmatched' : 'coverage_incomplete';
+  const details = selection.selected.map<NonNullable<z.infer<typeof geneResolutions>>[number]>(
+    ({ input, gene }, index) => {
+      const match = selection.resolved[index];
+      if (match && 'id' in match)
+        return { input, status: 'resolved', hgnc_id: match.id, symbol: match.symbol };
+      const status = match ? 'ambiguous' : matches.has(gene) ? 'source_match' : missStatus;
+      return { input, status, hgnc_id: null, symbol: null };
+    },
+  );
+  return { details, notices };
 }
 
 /** Join independent filters without interpolating any caller-controlled data. */

@@ -1,5 +1,6 @@
 /** @fileoverview Actionability empty-selector diagnostics against a populated mirror. */
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { z } from 'zod';
 import { getActionability } from '@/mcp-server/tools/definitions/get-actionability.tool.js';
 import { sourceUrls } from '@/store/download-source.js';
-import { closeStore, configureStore, refreshMirror } from '@/store/mirror-store.js';
+import { closeStore, configureStore, readView, refreshMirror } from '@/store/mirror-store.js';
 import { actionabilityCohorts } from '@/tracks/actionability/actionability.js';
 import { sourceBodies } from './sources.js';
 
@@ -109,6 +110,42 @@ it('identifies a withdrawn match only when the requested selectors reach it', as
   expect((await search({ curation_id: 'AC99', context: 'adult' })).notices.join(' ')).not.toContain(
     'was retracted',
   );
+});
+
+it('canonicalizes case and whitespace before matching a consensus', async () => {
+  const query = { context: 'adult', consensus: 'Strong Actionability' };
+  const exact = await search(query);
+  expect(exact.total).toBe(1);
+  expect(exact.filters.consensus).toBe('Strong Actionability');
+  expect(await search({ ...query, consensus: '  sTrOnG\t  ACTIONABILITY ' })).toEqual(exact);
+});
+
+it('requires a restart for a cursor signed with the 0.2.0 lowercase MONDO selector', async () => {
+  const filters = {
+    condition: 'mondo:0000001',
+    context: 'adult',
+    include_retracted: true,
+  } as const;
+  const first = await search({ ...filters, limit: 1 });
+  expect(first.total).toBe(3);
+  const current = z.string().parse(first.next_cursor);
+  const [, , position] = z
+    .tuple([z.literal(1), z.string(), z.array(z.union([z.string(), z.number()]))])
+    .parse(JSON.parse(Buffer.from(current, 'base64url').toString()));
+  const generation = readView((view) =>
+    view.generation(['actionability_adult', 'consensus_adult', 'hgnc']),
+  );
+  const signature = createHash('sha256')
+    .update(JSON.stringify(['actionability', filters, generation]))
+    .digest('base64url');
+  const legacy = Buffer.from(JSON.stringify([1, signature, position])).toString('base64url');
+  const oldPage = await runToolContract(getActionability, { ...filters, cursor: legacy });
+  expect(oldPage.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_cursor' } },
+  });
+  expect(JSON.stringify(oldPage.content)).toContain('without the cursor');
+  const next = await search({ ...filters, condition: 'MONDO_0000001', cursor: current });
+  expect(next.items).toHaveLength(2);
 });
 
 it('keeps a clamped page and a terminal page distinct from an empty search', async () => {

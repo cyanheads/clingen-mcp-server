@@ -66,6 +66,10 @@ const filterShape = {
   vcep: optionalText.describe(
     'Exact Variant Curation Expert Panel name from clingen_list_reference with topic vceps. Case-insensitive.',
   ),
+  published_since: z.iso
+    .date()
+    .optional()
+    .describe('Earliest publication date, inclusive. Use YYYY-MM-DD.'),
   exclude_retracted: z
     .boolean()
     .default(false)
@@ -81,7 +85,7 @@ const filterShape = {
 /** Search classification headers with optional exact allele, gene, condition and evidence criteria selectors. */
 export const searchVariantClassifications = tool('clingen_search_variant_classifications', {
   description:
-    'Search ClinGen Evidence Repository variant classifications by gene, allele, condition, assertion, evidence code or expert panel. Exact HGVS uses a live Allele Registry lookup when absent from the classification snapshot. Pass returned UUIDs to clingen_get_variant_classifications for live criterion assessments.',
+    'Search ClinGen Evidence Repository variant classifications by gene, allele, condition, assertion, evidence code, expert panel or publication date. Exact HGVS uses a live Allele Registry lookup when absent from the classification snapshot. Pass returned UUIDs to clingen_get_variant_classifications for live criterion assessments.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.strictObject({
     ...filterShape,
@@ -128,6 +132,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
           .optional()
           .describe('Whether the search expanded at least one bare criterion code.'),
         vcep: text.describe('Normalized expert panel name supplied for the search.'),
+        published_since: filterShape.published_since,
         exclude_retracted: z.boolean().describe('Whether explicitly retracted rows were excluded.'),
         fields: z.array(variantFields).describe('Additional fields selected for this page.'),
       })
@@ -142,7 +147,9 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       ),
     notices: z
       .array(z.string())
-      .describe('Criterion expansions, clamping notes or guidance for an empty search.'),
+      .describe(
+        'Criterion expansions, protein link interpretation, clamping or empty-search guidance.',
+      ),
     coverage: z
       .object({
         gene_count: z
@@ -163,7 +170,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects an HGVS expression or resolves it to a protein allele.',
+      when: 'A selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects HGVS or resolves it to a protein allele without usable ClinVar links.',
       recovery: 'Check the accepted selector forms in the tool input schema.',
     },
     {
@@ -255,6 +262,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         filters.criterion_met,
         filters.criterion_not_met,
         filters.vcep,
+        filters.published_since,
       ].some(Boolean) &&
       !filters.exclude_retracted
     )
@@ -329,7 +337,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     if ('proteinAllele' in resolved) {
       throw ctx.fail(
         'invalid_filter',
-        `The Allele Registry resolved hgvs to protein allele ${resolved.proteinAllele}. Live classification search requires a nucleotide allele.`,
+        `The Allele Registry resolved hgvs to protein allele ${resolved.proteinAllele} and returned no usable ClinVar Variation IDs.`,
         {
           recovery: { hint: 'Search by nucleotide HGVS, CAid or ClinVar Variation ID.' },
         },

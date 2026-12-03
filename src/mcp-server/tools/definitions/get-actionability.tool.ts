@@ -27,7 +27,7 @@ const selectors = z.object({
   ),
   curation_id: optionalText.describe('ClinGen Actionability identifier, such as AC133.'),
   consensus: optionalText.describe(
-    'Exact pair-level assertion from clingen_list_reference topic actionability_assertions.',
+    'Pair-level assertion from clingen_list_reference topic actionability_assertions. Ignores case and normalizes whitespace.',
   ),
   context: z
     .enum(['adult', 'pediatric', 'both'])
@@ -117,11 +117,16 @@ export const getActionability = tool('clingen_get_actionability', {
       throw validationError('Supply a gene, condition, curation ID or consensus.', {
         reason: 'invalid_filter',
       });
-    if (filters.consensus && !actionabilityAssertions.some(([code]) => code === filters.consensus))
-      throw validationError(
-        'Use an exact consensus from clingen_list_reference topic actionability_assertions.',
-        { reason: 'invalid_filter' },
-      );
+    if (filters.consensus) {
+      const normalized = filters.consensus.toLowerCase().replace(/\s+/gu, ' ');
+      const assertion = actionabilityAssertions.find(([code]) => code.toLowerCase() === normalized);
+      if (!assertion)
+        throw validationError(
+          'Use a consensus from clingen_list_reference topic actionability_assertions.',
+          { reason: 'invalid_filter' },
+        );
+      filters.consensus = assertion[0];
+    }
     if (filters.curation_id && !/^AC\d+$/i.test(filters.curation_id))
       throw validationError('Use an AC identifier followed by digits.', {
         reason: 'invalid_filter',
@@ -139,7 +144,6 @@ export const getActionability = tool('clingen_get_actionability', {
         {
           tool: 'actionability',
           filters: { ...filters, condition: canonicalCondition },
-          ...(filters.condition !== canonicalCondition && { legacyFilters: filters }),
           generation: view.generation(sourceIds),
           defaultLimit: 10,
           maxLimit: 100,

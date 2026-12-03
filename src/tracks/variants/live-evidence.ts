@@ -107,6 +107,10 @@ function getJson(
 }
 
 const registryIdentity = z.object({ '@id': z.string(), errorType: z.never().optional() });
+const registryProteinLinks = z.object({
+  externalRecords: z.object({ ClinVarVariations: z.array(z.unknown()) }),
+});
+const registryClinvarLink = z.object({ variationId: z.int().positive() });
 const registryRejection = z.object({
   errorType: z.string().trim().min(1),
   message: z.string().trim().min(1),
@@ -115,6 +119,23 @@ type RegistryResolution =
   | HgvsResolution
   | { rejected: z.infer<typeof registryRejection> }
   | { proteinAllele: string };
+
+/** Extract usable links without making optional external records part of identity validation. */
+function proteinResolution(proteinAllele: string, json: unknown): RegistryResolution {
+  const links = registryProteinLinks.safeParse(json);
+  if (!links.success) return { proteinAllele };
+  const ids = new Set<string>();
+  for (const link of links.data.externalRecords.ClinVarVariations) {
+    const parsed = registryClinvarLink.safeParse(link);
+    if (parsed.success) ids.add(String(parsed.data.variationId));
+  }
+  if (!ids.size) return { proteinAllele };
+  return {
+    resolved_via: 'allele_registry_protein',
+    protein_allele: proteinAllele,
+    clinvar_variation_ids: [...ids].sort(),
+  };
+}
 
 /** Resolves a local HGVS miss without treating unexpected responses as absent alleles. */
 export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<RegistryResolution> {
@@ -133,7 +154,7 @@ export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<Re
         const allele = /^https?:\/\/reg\.genome\.network\/allele\/((?:CA|PA)\d+)$/.exec(
           identity.data['@id'],
         )?.[1];
-        if (allele?.startsWith('PA')) return { proteinAllele: allele };
+        if (allele?.startsWith('PA')) return proteinResolution(allele, response.json);
         if (allele) return { resolved_via: 'allele_registry', caid: allele };
       }
     }

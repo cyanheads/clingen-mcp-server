@@ -287,7 +287,7 @@ type Entry = {
 
 /** Read GRCh38 and web findings for canonical HGNC genes in one batch. */
 export function geneDosage(db: SqlDb, ids: readonly string[]) {
-  const result = new Map<string, { entityId: string; assertions: Entry[] }>();
+  const result = new Map<string, { mappedEntityId: string | null; assertions: Entry[] }>();
   if (!ids.length) return result;
   const bindings = ids.map(() => '?').join(',');
   for (const row of db
@@ -297,7 +297,7 @@ export function geneDosage(db: SqlDb, ids: readonly string[]) {
     const item = readDosageRecord(row);
     if (!item.hgnc_id) continue;
     result.set(item.hgnc_id, {
-      entityId: z.string().parse(row.entity_id),
+      mappedEntityId: item.locations ? z.string().parse(row.entity_id) : null,
       assertions: item.assertions.map(({ source, hi, ts, evaluation_date }) => ({
         source,
         hi: { code: hi.code, canonical_label: hi.canonical_label },

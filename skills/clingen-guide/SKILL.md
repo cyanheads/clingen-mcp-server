@@ -4,7 +4,7 @@ description: Use clingen_* tools to trace ClinGen gene–disease, dosage, action
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -38,6 +38,6 @@ When the inventory identifies a curation, retrieve it in its own working-group c
 
 ### Variant evidence
 
-When starting from HGVS, preserve the accession, version, and expression spelling. Use the reported resolution to distinguish an exact mirror match, an Allele Registry match, and an unregistered allele. If the Registry identifies a protein allele, use a known nucleotide HGVS, CAid or ClinVar Variation ID to continue. A Registry failure leaves resolution unavailable. If you have a CAid or ClinVar Variation ID, search by that identifier. Confirm the selected classification's condition, panel, and retraction status before quoting it. Excluding retractions keeps records whose status is unknown.
+When starting from HGVS, preserve the accession, version, and expression spelling. Use the reported resolution to distinguish an exact mirror match, an Allele Registry match, and an unregistered allele. For a protein-allele resolution, inspect the linked nucleotide variant on each classification before attributing its evidence to the protein change. If the Registry supplies no usable link, continue with a known nucleotide HGVS, CAid or ClinVar Variation ID. A Registry failure leaves resolution unavailable. If you have a CAid or ClinVar Variation ID, search by that identifier. Confirm the selected classification's condition, panel, and retraction status before quoting it. Excluding retractions keeps records whose status is unknown.
 
 Use the detail result's evidence status before interpreting criteria. A mirror header can be available when the live evidence is unavailable, even after a live 404. Only a live result with an empty assessment array supports saying that no criterion assessments were returned. To find all observed strengths of a criterion, start with a bare code and `any_strength: true`. Use the `criterion_codes` topic for exact spellings and direction-specific counts. When interpreting a criterion strength suffix, follow that classification's guideline link for the panel-specific rule.

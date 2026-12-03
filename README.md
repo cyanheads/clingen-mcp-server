@@ -58,7 +58,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 
 ### `clingen_get_gene_validity` <sub>tool</sub>
 
-- At least one of `genes`, `disease` (MONDO ID or words in the disease name), `classification`, `moi`, or `gcep` (an exact panel name from `clingen_list_reference`); filters combine with AND, and any listed gene can match
+- At least one of `genes`, `disease` (MONDO ID or words in the disease name), `classification`, `moi`, `gcep` (an exact panel name from `clingen_list_reference`), or `classified_since` (inclusive UTC calendar date, `YYYY-MM-DD`). Filters combine with AND, and any listed gene can match. Validity and gene-mode dosage searches report each input in `filters.gene_resolutions`, including aliases and unresolved entries.
 - Disease selectors across the three disease searches accept both `MONDO:0001586` and `MONDO_0001586`. Validity accepts MOI codes and the inheritance names listed by the `moi` reference topic.
 - Up to 500 assertions per page (default 25), newest classification first, continued with `next_cursor`
 - Rows carry `classification`, `classification_date`, `moi`, `gcep`, `sop`, and the `report_url` that holds the evidence and scores; Disputed, Refuted, and No Known Disease Relationship assertions come back like any other
@@ -69,7 +69,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 
 - `mode: "gene"` takes `genes`, with `assembly` defaulting to GRCh38. `mode: "interval"` takes `assembly` (`GRCh37` or `GRCh38`), `chromosome`, and 1-based inclusive `start` and `end`, and returns curated genes and regions with overlapping ClinGen coordinates. Up to 500 per page (default 25)
 - `hi_code` and `ts_code` filter the same source assertion. Accepted codes are `0`–`3`, `30` (autosomal recessive), `40` (dosage sensitivity unlikely), and `-1` (also accepts `Not yet evaluated`). Unknown codes return `invalid_filter`
-- Gene-mode `containing_regions` lists separately curated regions that fully contain a gene location on the selected assembly. Each region has its own scores and report URL. An unavailable coordinate feed yields `null`.
+- Gene-mode `containing_regions` lists separately curated regions that fully contain a gene location on the selected assembly. Each region has its own scores and report URL. Both gene mode and the inventory return `null` if a coordinate feed or the gene’s location is missing. An empty list means a mapped gene had no containing region. Use interval mode if you know the coordinates.
 - Interval rows report overlap in bases and whether the query contains the complete location. `unmapped_curations` lists available curations across the assembly with missing coordinates and an HI or TS grade of `2` or `3`. Use it to check omissions when interpreting a partial result.
 - Rows carry `hi` and `ts` evidence, selected-assembly `locations`, and per-source `assertions`. Interval coverage is partial when a required feed is unavailable or any curated entity lacks coordinates on that assembly. An interval with no mapped overlap leaves the dosage effect unknown. When score filters remove all mapped overlaps, the notice identifies the filter mismatch
 
@@ -77,16 +77,16 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 
 ### `clingen_get_actionability` <sub>tool</sub>
 
-- Supply at least one of `gene`, `condition` (MONDO ID, six-digit OMIM ID, or words in the condition name), `curation_id` (`AC` plus digits), or `consensus` (an exact code from `clingen_list_reference` topic `actionability_assertions`). With consensus, condition text matches the subject’s disease name. Use the curation ID to select a known curation. For example, use `{"context":"adult","consensus":"Definitive Actionability"}` to find Adult curations with a Definitive assertion. Context defaults to `both`. Up to 100 per page (default 10)
+- Supply at least one of `gene`, `condition` (MONDO ID, six-digit OMIM ID, or words in the condition name), `curation_id` (`AC` plus digits), or `consensus` (a label from `clingen_list_reference` topic `actionability_assertions`, matched ignoring case and normalizing whitespace). With consensus, condition text matches the subject’s disease name. Use the curation ID to select a known curation. For example, use `{"context":"adult","consensus":"Definitive Actionability"}` to find Adult curations with a Definitive assertion. Context defaults to `both`. Up to 100 per page (default 10)
 - `gene`, `condition`, and `consensus` must match the same subject–disease pair. Each result includes the full curation, all subject pairs and outcomes, and a readable report in `report_url`. Retracted curations are excluded by default. When an explicit ID matches a hidden retraction, the tool points to `include_retracted: true`
 
 ---
 
 ### `clingen_search_variant_classifications` <sub>tool</sub>
 
-- Filters: `gene`, `clinvar_variation_id`, `caid`, `hgvs`, `condition`, `classification`, `criterion_met`, `criterion_not_met`, `vcep`, and `exclude_retracted` (retracted classifications are included by default); at least one is required. Up to 500 per page (default 25)
+- Filters: `gene`, `clinvar_variation_id`, `caid`, `hgvs`, `condition`, `classification`, `criterion_met`, `criterion_not_met`, `vcep`, `published_since` (inclusive `YYYY-MM-DD`), and `exclude_retracted` (retracted classifications are included by default); at least one is required. Up to 500 per page (default 25)
 - `clinvar_variation_id` accepts digits or an unversioned nine-digit VCV accession such as `VCV000142423`. For `classification`, `LP`, `VUS`, and `LB` are case-insensitive aliases for Likely Pathogenic, Uncertain Significance, and Likely Benign
-- `hgvs` checks the exact expression in the mirror first. On a miss, the tool sends the standalone accession-qualified expression to the ClinGen Allele Registry. A nucleotide allele resolves to a CAid, a valid unregistered allele returns `unresolved`, and a recognized HGVS rejection returns `invalid_filter` with the upstream reason. A confirmed protein allele returns `invalid_filter` with nucleotide search guidance. Registry failures return `allele_resolution_unavailable`
+- `hgvs` checks the exact expression in the mirror first. On a miss, the tool sends the standalone accession-qualified expression to the ClinGen Allele Registry. A nucleotide allele resolves to a CAid, a valid unregistered allele returns `unresolved`, and a recognized HGVS rejection returns `invalid_filter` with the upstream reason. For a protein allele, the tool searches the ClinVar Variation IDs linked by the Registry. The returned classifications describe the linked nucleotide variants. A confirmed protein allele without usable links returns `invalid_filter` with nucleotide search guidance. Registry failures return `allele_resolution_unavailable`
 - `criterion_met` and `criterion_not_met` match exact codes by default. Set `any_strength: true` with a bare code such as `PS3` to include its observed strengths. Suffixed codes remain exact. The `criterion_codes` reference lists accepted spellings and counts for both directions.
 - `fields` adds `hgvs`, `interpretation_summary`, or `pmids` to each row. Rows carry the `uuid` that `clingen_get_variant_classifications` takes; an empty search lists the filters that matched nothing in `empty_filters`
 

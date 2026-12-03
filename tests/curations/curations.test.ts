@@ -75,6 +75,100 @@ async function populate() {
 }
 
 describe('gene validity', () => {
+  it('diagnoses every gene in validity and dosage batches without changing the selected rows', async () => {
+    await populate();
+    const genes = [' oldalpha ', 'UNKNOWN', 'OLDALPHA', 'SHARED', 'HGNC:99999999', 'DELTA'];
+    const resolutions = [
+      { input: ' oldalpha ', status: 'resolved', hgnc_id: 'HGNC:100', symbol: 'ALPHA' },
+      { input: 'UNKNOWN', status: 'unmatched', hgnc_id: null, symbol: null },
+      { input: 'OLDALPHA', status: 'resolved', hgnc_id: 'HGNC:100', symbol: 'ALPHA' },
+      { input: 'SHARED', status: 'ambiguous', hgnc_id: null, symbol: null },
+      { input: 'HGNC:99999999', status: 'unmatched', hgnc_id: null, symbol: null },
+      { input: 'DELTA', status: 'resolved', hgnc_id: 'HGNC:400', symbol: 'DELTA' },
+    ];
+    const valid = success(
+      await runToolContract(validity, { genes, classification: 'Strong' }),
+      validity.output,
+    );
+    const dos = success(
+      await runToolContract(dosage, { genes, mode: 'gene', limit: 501 }),
+      dosage.output,
+    );
+    expect(valid).toMatchObject({ total: 0, filters: { gene_resolutions: resolutions } });
+    expect(dos).toMatchObject({
+      total: 1,
+      limit: 500,
+      items: [{ hgnc_id: 'HGNC:100' }],
+      filters: { gene_resolutions: resolutions },
+    });
+    for (const result of [valid, dos]) {
+      expect(result.notices).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'No HGNC gene or ClinGen record matches: UNKNOWN, HGNC:99999999.',
+          ),
+          expect.stringContaining('Ambiguous gene symbol SHARED'),
+        ]),
+      );
+    }
+  });
+
+  it('distinguishes source-only matches from unresolved selectors when HGNC is unavailable', async () => {
+    delete bodies.hgnc;
+    await refreshMirror();
+    const genes = ['ALPHA', 'HGNC:100', 'UNKNOWN'];
+    const valid = success(
+      await runToolContract(validity, { genes, classification: 'Strong' }),
+      validity.output,
+    );
+    const dos = success(
+      await runToolContract(dosage, { genes, mode: 'gene', hi_code: '2' }),
+      dosage.output,
+    );
+    for (const result of [valid, dos]) {
+      expect(result).toMatchObject({
+        total: 0,
+        filters: {
+          gene_resolutions: [
+            { input: 'ALPHA', status: 'source_match', hgnc_id: null, symbol: null },
+            { input: 'HGNC:100', status: 'source_match', hgnc_id: null, symbol: null },
+            { input: 'UNKNOWN', status: 'coverage_incomplete', hgnc_id: null, symbol: null },
+          ],
+        },
+      });
+      expect(result.notices).toContain(
+        'No match in the available HGNC and ClinGen sources: UNKNOWN. Source coverage is incomplete.',
+      );
+    }
+  });
+
+  it('preserves mixed-batch union membership, duplicate selectors and the legacy cursor binding', async () => {
+    await populate();
+    const genes = ['OLDALPHA', 'UNKNOWN', 'OLDALPHA', 'SHARED', 'HGNC:99999999'];
+    const first = success(await runToolContract(validity, { genes, limit: 1 }), validity.output);
+    expect(first).toMatchObject({
+      total: 2,
+      filters: { genes },
+      items: [{ assertion_id: 'CGGV:assertion_1' }],
+    });
+    const signature = createHash('sha256')
+      .update(
+        JSON.stringify(['clingen_get_gene_validity', { genes }, '[["hgnc",1],["validity",1]]']),
+      )
+      .digest('base64url');
+    const cursor = Buffer.from(
+      JSON.stringify([1, signature, ['2025-01-02T00:00:00.000Z', 'CGGV:assertion_1']]),
+    ).toString('base64url');
+    expect(
+      Buffer.from(z.string().parse(first.next_cursor), 'base64url').toString('utf8'),
+    ).toContain(signature);
+    const second = success(
+      await runToolContract(validity, { genes, limit: 1, cursor }),
+      validity.output,
+    );
+    expect(second.items).toMatchObject([{ assertion_id: 'CGGCIEX:assertion_1' }]);
+  });
+
   it('finds historical symbols and literal quoted disease names across keyset pages', async () => {
     await populate();
     const filters = {
@@ -221,7 +315,7 @@ describe('dosage sensitivity', () => {
     bodies.dosage_gene_grch38 += `\n${secondContainedLocation}`;
     await populate();
     const result = success(
-      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA', 'GAMMA'] }),
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA', 'BETA', 'GAMMA'] }),
       dosage.output,
     );
     const region = {
@@ -234,19 +328,22 @@ describe('dosage sensitivity', () => {
     expect(result).toMatchObject({
       items: [
         { gene: 'OLDALPHA', hi: { code: '30' }, ts: { code: '40' }, containing_regions: [region] },
-        { gene: 'GAMMA', locations: null, containing_regions: [] },
+        { gene: 'BETA', locations: null, containing_regions: null },
+        { gene: 'GAMMA', locations: null, containing_regions: null },
       ],
       sources: expect.arrayContaining([
         expect.objectContaining({ id: 'dosage_region_grch38', generation: 1 }),
       ]),
     });
     const inventory = success(
-      await runToolContract(lookup, { genes: ['ALPHA', 'DELTA'] }),
+      await runToolContract(lookup, { genes: ['ALPHA', 'BETA', 'GAMMA', 'DELTA'] }),
       lookup.output,
     );
     expect(inventory.items).toMatchObject([
       { dosage: { status: 'curated', complete: true, containing_regions: [region] } },
-      { dosage: { status: 'not_curated', complete: true, containing_regions: [] } },
+      { dosage: { status: 'curated', complete: true, containing_regions: null } },
+      { dosage: { status: 'curated', complete: true, containing_regions: null } },
+      { dosage: { status: 'not_curated', complete: true, containing_regions: null } },
     ]);
     const linked = success(
       await runToolContract(dosage, { mode: 'gene', assembly: 'GRCh37', genes: ['ALPHA'] }),
@@ -352,7 +449,7 @@ describe('dosage sensitivity', () => {
     );
   });
 
-  it('accepts released gene cursors and binds newly issued cursors to region generations', async () => {
+  it('requires gene-mode cursors to include the region generation', async () => {
     await populate();
     const genes = ['ALPHA', 'BETA', 'GAMMA'];
     const generation = JSON.stringify([
@@ -373,11 +470,17 @@ describe('dosage sensitivity', () => {
     const cursor = Buffer.from(JSON.stringify([1, signature, ['gene', 'HGNC:100']])).toString(
       'base64url',
     );
-    const result = success(
+    failure(
       await runToolContract(dosage, { mode: 'gene', genes, cursor, limit: 1 }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes, limit: 1 }),
       dosage.output,
     );
-    expect(result).toMatchObject({ total: 3, has_more: true, items: [{ hgnc_id: 'HGNC:200' }] });
+    expect(result).toMatchObject({ total: 3, has_more: true, items: [{ hgnc_id: 'HGNC:100' }] });
     const nextCursor = z.string().parse(result.next_cursor);
     const nextPage = success(
       await runToolContract(dosage, { mode: 'gene', genes, cursor: nextCursor, limit: 1 }),
@@ -385,9 +488,8 @@ describe('dosage sensitivity', () => {
     );
     expect(nextPage).toMatchObject({
       total: 3,
-      has_more: false,
-      next_cursor: null,
-      items: [{ hgnc_id: 'HGNC:300' }],
+      has_more: true,
+      items: [{ hgnc_id: 'HGNC:200' }],
     });
     bodies.dosage_region_grch38 = sourceBodies.dosage_region_grch38.replace(
       'Example region',
@@ -400,11 +502,12 @@ describe('dosage sensitivity', () => {
       'invalid_cursor',
       'without a cursor',
     );
-    const legacyPage = success(
+    failure(
       await runToolContract(dosage, { mode: 'gene', genes, cursor, limit: 1 }),
-      dosage.output,
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
     );
-    expect(legacyPage).toMatchObject({ items: [{ hgnc_id: 'HGNC:200' }] });
     bodies.dosage_gene_grch38 = sourceBodies.dosage_gene_grch38.replace(
       'chrX:100-200',
       'chrX:100-190',
@@ -1171,6 +1274,36 @@ describe('cross-track gene inventory', () => {
 });
 
 describe('curation tool recovery', () => {
+  it('identifies the failing dosage coordinate or mode selector', async () => {
+    await populate();
+    const interval = {
+      mode: 'interval',
+      assembly: 'GRCh38',
+      chromosome: 'X',
+      start: 1,
+      end: 2,
+    } as const;
+    const cases = [
+      [{ ...interval, assembly: undefined }, /assembly.*GRCh37.*GRCh38/i],
+      [{ ...interval, chromosome: undefined }, /requires.*chromosome.*1.22.*X.*Y.*M.*MT/i],
+      [{ ...interval, chromosome: '23' }, /23.*1.22.*X.*Y.*M.*MT/i],
+      [{ ...interval, start: undefined }, /requires.*start/i],
+      [{ ...interval, end: undefined }, /requires.*end/i],
+      [{ ...interval, start: 3 }, /start must not exceed end/i],
+      [{ ...interval, genes: ['ALPHA'] }, /genes.*gene mode/i],
+      [{ mode: 'gene' }, /gene mode requires genes/i],
+      [{ mode: 'gene', genes: ['ALPHA'], end: 2 }, /end.*interval mode/i],
+    ] satisfies [z.input<typeof dosage.input>, RegExp][];
+    for (const [input, message] of cases) {
+      const result = await runToolContract(dosage, input);
+      failure(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'clingen_list_reference');
+      expect(result.structuredContent).toMatchObject({
+        error: { message: expect.stringMatching(message) },
+      });
+      expect(textContent(result)).toMatch(message);
+    }
+  });
+
   it('rejects unrecognized selectors before executing Actionability and inventory reads', async () => {
     await populate();
     const searchInput = { gene: 'ALPHA', extra: 'unexpected' };

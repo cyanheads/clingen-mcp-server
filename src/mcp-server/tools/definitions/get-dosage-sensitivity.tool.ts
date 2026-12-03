@@ -6,6 +6,8 @@ import { metadataShape, optionalText, pageWindow, sourceMeta } from '../../../sh
 import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import {
   countCuration,
+  geneDiagnostics,
+  geneResolutions,
   geneSelectors,
   type Predicate,
   paginationInput,
@@ -43,6 +45,7 @@ const locationOverlap = dosageLocation
 const outputFilters = z.object({
   mode: mode.describe('Gene lookup or interval overlap.'),
   genes: z.array(z.string()).optional().describe('Normalized gene filters.'),
+  gene_resolutions: geneResolutions,
   assembly: assemblyChoice.describe('Reference assembly used for coordinates.'),
   chromosome: z.string().optional().describe('Normalized chromosome with chr prefix.'),
   start: position.optional().describe('First base, 1-based inclusive.'),
@@ -99,7 +102,7 @@ export const getDosageSensitivityTool = tool(name, {
             containing_regions: containingRegions
               .optional()
               .describe(
-                'Gene mode only. Curated regions that fully contain a gene location, or null when a coordinate feed is unavailable.',
+                'Gene mode only. Curated regions that fully contain a gene location, or null if the gene lacks a mapped location or a coordinate feed is unavailable.',
               ),
             overlap: z
               .array(locationOverlap)
@@ -167,7 +170,8 @@ export const getDosageSensitivityTool = tool(name, {
         ? (dosageChromosome(input.chromosome) ?? undefined)
         : undefined;
       const { start, end } = input;
-      const genes = input.genes ? geneSelectors(view, input.genes) : undefined;
+      const genes =
+        input.mode === 'gene' && input.genes ? geneSelectors(view, input.genes) : undefined;
       const [geneSource, regionSource, webSource, mondoSource] = dosageSources(assembly);
       const interval = input.mode === 'interval';
       const membership = interval ? [geneSource, regionSource] : [geneSource, webSource];
@@ -176,18 +180,17 @@ export const getDosageSensitivityTool = tool(name, {
       ];
       let coordinates: DosageLocation | undefined;
       if (interval) {
-        if (
-          genes ||
-          !input.assembly ||
-          !chromosome ||
-          start === undefined ||
-          end === undefined ||
-          start > end
-        ) {
-          invalidFilter(
-            'Supply an assembly, chromosome and ascending 1-based inclusive interval in interval mode.',
-          );
+        if (input.genes) invalidFilter('The genes selector belongs to gene mode.');
+        if (!input.assembly) invalidFilter('Interval mode requires assembly (GRCh37 or GRCh38).');
+        if (!chromosome) {
+          const problem = input.chromosome
+            ? `Unsupported chromosome "${input.chromosome}".`
+            : 'Interval mode requires chromosome.';
+          invalidFilter(`${problem} Use 1–22, X, Y, M or MT, with an optional chr prefix.`);
         }
+        if (start === undefined) invalidFilter('Interval mode requires start (1-based inclusive).');
+        if (end === undefined) invalidFilter('Interval mode requires end (1-based inclusive).');
+        if (start > end) invalidFilter('Interval start must not exceed end.');
         coordinates = { chromosome, start, end };
         predicates.push({
           name: 'interval',
@@ -196,9 +199,11 @@ export const getDosageSensitivityTool = tool(name, {
           bindings: [assembly, chromosome, end, start],
         });
       } else {
-        if (!genes || input.chromosome || start !== undefined || end !== undefined) {
-          invalidFilter('Supply a gene batch without interval coordinates in gene mode.');
-        }
+        const fields = (['chromosome', 'start', 'end'] as const).filter(
+          (field) => input[field] !== undefined,
+        );
+        if (fields.length) invalidFilter(`Use ${fields.join(', ')} in interval mode.`);
+        if (!genes) invalidFilter('Gene mode requires genes.');
         const terms: string[] = [];
         if (genes.ids.length) terms.push(`hgnc_id IN (${genes.ids.map(() => '?').join(',')})`);
         if (genes.symbols.length)
@@ -237,10 +242,6 @@ export const getDosageSensitivityTool = tool(name, {
         maxLimit: 500,
         filters,
         generation: view.generation(sources),
-        ...(input.cursor &&
-          !interval && {
-            legacyGeneration: view.generation([...membership, mondoSource, 'hgnc']),
-          }),
         tool: name,
         keyTypes: ['string', 'string'],
       });
@@ -252,13 +253,16 @@ export const getDosageSensitivityTool = tool(name, {
         .all(...where.bindings, ...(page.after ?? []), page.limit + 1);
       const hasMore = rows.length > page.limit;
       const last = rows[page.limit - 1];
-      const pageRows = rows.slice(0, page.limit);
+      const pageRows = rows.slice(0, page.limit).map((row) => ({
+        entityId: z.string().parse(row.entity_id),
+        record: readDosageRecord(row),
+      }));
       const containing =
         !interval && view.ready([geneSource, regionSource])
           ? readContainingRegions(
               view.db,
               assembly,
-              pageRows.map((row) => z.string().parse(row.entity_id)),
+              pageRows.flatMap(({ entityId, record }) => (record.locations ? [entityId] : [])),
             )
           : null;
       const unmappedCurations = interval ? readUnmappedCurations(view.db, assembly) : undefined;
@@ -275,7 +279,17 @@ export const getDosageSensitivityTool = tool(name, {
             ) LIMIT 1`,
             )
             .get(assembly) !== undefined);
-      const notices = [...page.notices, ...(genes?.notices ?? [])];
+      const diagnostics = genes
+        ? geneDiagnostics(view.db, genes, sourcesReady, {
+            sql: `CASE WHEN substr(wanted.value, 1, 5) = 'HGNC:' THEN EXISTS (
+              SELECT 1 FROM dosage_entity WHERE assembly = ? AND hgnc_id = wanted.value AND kind = 'gene'
+            ) ELSE EXISTS (
+              SELECT 1 FROM dosage_symbol WHERE assembly = ? AND symbol = lower(wanted.value)
+            ) END`,
+            bindings: [assembly, assembly],
+          })
+        : undefined;
+      const notices = [...page.notices, ...(diagnostics?.notices ?? [])];
       if (!sourcesReady)
         notices.push(
           'Dosage coverage is partial. Counts reflect the available membership sources.',
@@ -304,14 +318,12 @@ export const getDosageSensitivityTool = tool(name, {
         }
       }
       return {
-        items: pageRows.map((row) => {
-          const record = readDosageRecord(row);
+        items: pageRows.map(({ entityId, record }) => {
           if (!coordinates)
             return {
               ...record,
-              containing_regions: containing
-                ? (containing.get(z.string().parse(row.entity_id)) ?? [])
-                : null,
+              containing_regions:
+                containing && record.locations ? (containing.get(entityId) ?? []) : null,
             };
           const query = coordinates;
           const overlap = (record.locations ?? []).flatMap((location) => {
@@ -333,7 +345,7 @@ export const getDosageSensitivityTool = tool(name, {
           return { ...record, overlap };
         }),
         unmapped_curations: unmappedCurations,
-        filters,
+        filters: { ...filters, gene_resolutions: diagnostics?.details },
         total,
         limit: page.limit,
         has_more: hasMore,

@@ -33,6 +33,7 @@ export interface VariantFilters {
   fields: z.infer<typeof variantFields>[];
   gene?: string | undefined;
   hgvs?: string | undefined;
+  published_since?: string | undefined;
   vcep?: string | undefined;
 }
 
@@ -51,6 +52,17 @@ export const resolutionSchema = z
         caid: z.string().describe('Canonical Allele Registry ID used in the search.'),
       })
       .describe('HGVS resolved to a CAid.'),
+    z
+      .object({
+        resolved_via: z
+          .literal('allele_registry_protein')
+          .describe('Live Allele Registry protein match with ClinVar links.'),
+        protein_allele: z.string().describe('Protein Allele Registry ID.'),
+        clinvar_variation_ids: z
+          .array(z.string())
+          .describe('ClinVar Variation IDs linked to the protein change and used in the search.'),
+      })
+      .describe('HGVS resolved to ClinVar Variation IDs through a protein allele.'),
     z
       .object({
         resolved_via: z
@@ -255,6 +267,13 @@ export function variants(
   ] as const) {
     if (value !== undefined) clauses.push({ name, sql: `${column} = ?`, bindings: [value] });
   }
+  if (filters.published_since !== undefined) {
+    clauses.push({
+      name: 'published_since',
+      sql: 'sort_date >= ?',
+      bindings: [filters.published_since],
+    });
+  }
   for (const [name, direction, code] of [
     ['criterion_met', 'met', filters.criterion_met],
     ['criterion_not_met', 'not_met', filters.criterion_not_met],
@@ -297,6 +316,17 @@ export function variants(
       break;
     case 'allele_registry':
       clauses.push({ name: 'hgvs', sql: 'caid = ?', bindings: [resolution.caid] });
+      break;
+    case 'allele_registry_protein':
+      // One bound JSON array avoids SQLite's variable limit for larger link sets.
+      clauses.push({
+        name: 'hgvs',
+        sql: 'clinvar_id IN (SELECT value FROM json_each(?))',
+        bindings: [JSON.stringify(resolution.clinvar_variation_ids)],
+      });
+      notices.push(
+        'Matches are nucleotide classifications linked by ClinVar to the protein change.',
+      );
       break;
     case 'unresolved':
       clauses.push({ name: 'hgvs', sql: '0', bindings: [] });
