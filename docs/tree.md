@@ -1,6 +1,6 @@
 # clingen-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 01:07:25
+Generated on: 2026-12-03 22:41:35
 
 ```text
 clingen-mcp-server/
@@ -26,6 +26,7 @@ clingen-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -191,6 +192,7 @@ clingen-mcp-server/
 │   ├── curations/
 │   │   ├── actionability-filters.test.ts
 │   │   ├── curations.test.ts
+│   │   ├── date-bounds.test.ts
 │   │   ├── selector-parity.test.ts
 │   │   └── sources.ts
 │   ├── store/
