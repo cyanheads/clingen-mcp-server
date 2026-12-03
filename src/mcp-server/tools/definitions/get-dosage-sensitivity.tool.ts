@@ -1,13 +1,9 @@
 /** @fileoverview Read ClinGen gene dosage or intersect an assembly-specific CNV interval. */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  JsonRpcErrorCode,
-  serviceUnavailable,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { metadataShape, optionalText, pageWindow, sourceMeta } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import {
   countCuration,
   geneSelectors,
@@ -15,11 +11,20 @@ import {
   paginationInput,
   paginationOutput,
 } from '../../../tracks/curation-query.js';
-import { dosageSources, readDosageRecord } from '../../../tracks/dosage/dosage.js';
 import {
+  dosageSources,
+  readContainingRegions,
+  readDosageRecord,
+  readUnmappedCurations,
+} from '../../../tracks/dosage/dosage.js';
+import {
+  containingRegions,
+  type DosageLocation,
   dosageAssemblies,
   dosageChromosome,
+  dosageLocation,
   dosageRow,
+  unmappedCuration,
 } from '../../../tracks/dosage/dosage-record.js';
 import { dosageCode, dosageScores } from '../../../tracks/dosage/dosage-scores.js';
 
@@ -27,6 +32,14 @@ const name = 'clingen_get_dosage_sensitivity';
 const mode = z.enum(['gene', 'interval']);
 const assemblyChoice = z.enum(dosageAssemblies);
 const position = z.number().int().positive();
+const locationOverlap = dosageLocation
+  .extend({
+    bases: position.describe('Number of overlapping bases, counting both endpoints.'),
+    extent: z
+      .enum(['complete', 'partial'])
+      .describe('Whether the query contains the entire published location.'),
+  })
+  .describe('One published location and the extent of its overlap with the query.');
 const outputFilters = z.object({
   mode: mode.describe('Gene lookup or interval overlap.'),
   genes: z.array(z.string()).optional().describe('Normalized gene filters.'),
@@ -80,8 +93,30 @@ export const getDosageSensitivityTool = tool(name, {
   }),
   output: z.object({
     items: z
-      .array(dosageRow)
+      .array(
+        dosageRow
+          .extend({
+            containing_regions: containingRegions
+              .optional()
+              .describe(
+                'Gene mode only. Curated regions that fully contain a gene location, or null when a coordinate feed is unavailable.',
+              ),
+            overlap: z
+              .array(locationOverlap)
+              .optional()
+              .describe(
+                'Interval mode only. Each matching published location and its overlap with the query.',
+              ),
+          })
+          .describe('One curated entity with the enrichment for the selected mode.'),
+      )
       .describe('Matching curated genes and regions with locations and dosage evidence.'),
+    unmapped_curations: z
+      .array(unmappedCuration)
+      .optional()
+      .describe(
+        'Interval mode only. Available assembly-wide curations without locations and with HI or TS grade 2 or 3. The list is independent of the query interval and score filters.',
+      ),
     filters: outputFilters.describe('The effective gene or interval filters.'),
     ...paginationOutput,
     coverage_complete: z
@@ -139,6 +174,7 @@ export const getDosageSensitivityTool = tool(name, {
       const predicates: Predicate[] = [
         { name: 'assembly', sql: 'assembly = ?', bindings: [assembly] },
       ];
+      let coordinates: DosageLocation | undefined;
       if (interval) {
         if (
           genes ||
@@ -152,6 +188,7 @@ export const getDosageSensitivityTool = tool(name, {
             'Supply an assembly, chromosome and ascending 1-based inclusive interval in interval mode.',
           );
         }
+        coordinates = { chromosome, start, end };
         predicates.push({
           name: 'interval',
           sql: `(kind, entity_id) IN (SELECT loc.kind, loc.entity_id FROM dosage_location loc
@@ -182,16 +219,9 @@ export const getDosageSensitivityTool = tool(name, {
           bindings: [...(hi ? [hi] : []), ...(ts ? [ts] : [])],
         });
       if (!membership.some((id) => view.ready([id]))) {
-        throw serviceUnavailable('No ClinGen dosage snapshot is published for this scope.', {
-          reason: 'mirror_unavailable',
-        });
+        throw mirrorUnavailable(view, 'No ClinGen dosage snapshot is published for this scope.');
       }
-      const sources = [
-        ...membership,
-        ...(interval ? [webSource] : []),
-        mondoSource,
-        'hgnc',
-      ] as const;
+      const sources = [geneSource, regionSource, webSource, mondoSource, 'hgnc'] as const;
       const filters = {
         mode: input.mode,
         assembly,
@@ -207,6 +237,10 @@ export const getDosageSensitivityTool = tool(name, {
         maxLimit: 500,
         filters,
         generation: view.generation(sources),
+        ...(input.cursor &&
+          !interval && {
+            legacyGeneration: view.generation([...membership, mondoSource, 'hgnc']),
+          }),
         tool: name,
         keyTypes: ['string', 'string'],
       });
@@ -218,18 +252,29 @@ export const getDosageSensitivityTool = tool(name, {
         .all(...where.bindings, ...(page.after ?? []), page.limit + 1);
       const hasMore = rows.length > page.limit;
       const last = rows[page.limit - 1];
+      const pageRows = rows.slice(0, page.limit);
+      const containing =
+        !interval && view.ready([geneSource, regionSource])
+          ? readContainingRegions(
+              view.db,
+              assembly,
+              pageRows.map((row) => z.string().parse(row.entity_id)),
+            )
+          : null;
+      const unmappedCurations = interval ? readUnmappedCurations(view.db, assembly) : undefined;
       const sourcesReady = view.ready([...membership, interval ? webSource : 'hgnc']);
       const unmapped =
         interval &&
-        view.db
-          .prepare(
-            `SELECT 1 FROM dosage_entity d WHERE d.assembly = ?
+        ((unmappedCurations?.length ?? 0) > 0 ||
+          view.db
+            .prepare(
+              `SELECT 1 FROM dosage_entity d WHERE d.assembly = ?
             AND NOT EXISTS (
               SELECT 1 FROM dosage_location l
               WHERE l.assembly = d.assembly AND l.kind = d.kind AND l.entity_id = d.entity_id
             ) LIMIT 1`,
-          )
-          .get(assembly) !== undefined;
+            )
+            .get(assembly) !== undefined);
       const notices = [...page.notices, ...(genes?.notices ?? [])];
       if (!sourcesReady)
         notices.push(
@@ -259,7 +304,35 @@ export const getDosageSensitivityTool = tool(name, {
         }
       }
       return {
-        items: rows.slice(0, page.limit).map(readDosageRecord),
+        items: pageRows.map((row) => {
+          const record = readDosageRecord(row);
+          if (!coordinates)
+            return {
+              ...record,
+              containing_regions: containing
+                ? (containing.get(z.string().parse(row.entity_id)) ?? [])
+                : null,
+            };
+          const query = coordinates;
+          const overlap = (record.locations ?? []).flatMap((location) => {
+            if (location.chromosome !== query.chromosome) return [];
+            const first = Math.max(query.start, location.start);
+            const last = Math.min(query.end, location.end);
+            if (first > last) return [];
+            return [
+              {
+                ...location,
+                bases: last - first + 1,
+                extent:
+                  first === location.start && last === location.end
+                    ? ('complete' as const)
+                    : ('partial' as const),
+              },
+            ];
+          });
+          return { ...record, overlap };
+        }),
+        unmapped_curations: unmappedCurations,
         filters,
         total,
         limit: page.limit,

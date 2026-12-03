@@ -3,7 +3,13 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { ftsTokens, pageWindow, sourceMeta } from '../../shared/query.js';
 import type { ReadView } from '../../store/contracts.js';
-import { countCuration, type Predicate, predicateWhere } from '../curation-query.js';
+import {
+  countCuration,
+  geneChoices,
+  geneChoicesText,
+  type Predicate,
+  predicateWhere,
+} from '../curation-query.js';
 import {
   classificationsSources,
   uuidPattern,
@@ -16,6 +22,7 @@ export const variantFields = z
   .describe('Published HGVS expressions, interpretation summary or PubMed citations.');
 
 export interface VariantFilters {
+  any_strength?: true;
   caid?: string | undefined;
   classification?: string | undefined;
   clinvar_variation_id?: string | undefined;
@@ -107,6 +114,13 @@ const countGroups = z.array(
   }),
 );
 const panelRows = z.array(z.object({ name: z.string(), count: z.number() }));
+const criterionCounts = z.array(
+  z.object({
+    code: z.string(),
+    met_count: z.number(),
+    not_met_count: z.number(),
+  }),
+);
 
 /** Count all classifications, including retractions, grouped by resolved gene. */
 export function geneVariantCounts(
@@ -153,6 +167,20 @@ export function variantPanels(view: ReadView): { name: string; count: number }[]
   );
 }
 
+/** Count distinct classifications by exact indexed criterion code and direction. */
+export function variantCriterionCounts(view: ReadView) {
+  return criterionCounts.parse(
+    view.db
+      .prepare(`
+        SELECT code,
+          COUNT(*) FILTER (WHERE direction = 'met') AS met_count,
+          COUNT(*) FILTER (WHERE direction = 'not_met') AS not_met_count
+        FROM variant_criterion GROUP BY code ORDER BY code
+      `)
+      .all(),
+  );
+}
+
 /** Check exact HGVS membership independently of other selectors. */
 export function hasHgvs(view: ReadView, hgvs: string): boolean {
   return (
@@ -165,10 +193,10 @@ export function resolveVariantGene(view: ReadView, gene: string | undefined) {
   const resolved = gene ? view.resolveGenes([gene])[0] : null;
   if (resolved && 'candidates' in resolved) {
     throw validationError(
-      `The gene symbol is ambiguous. Candidates: ${resolved.candidates.join(', ')}.`,
+      `The gene symbol is ambiguous. Candidates: ${geneChoicesText(resolved.candidates)}.`,
       {
         reason: 'invalid_filter',
-        candidates: resolved.candidates,
+        ...geneChoices(resolved.candidates),
         recovery: { hint: 'Retry with an HGNC ID from the candidates.' },
       },
     );
@@ -193,6 +221,7 @@ export function variants(
     keyTypes: ['string', 'string'],
   });
   const clauses: Predicate[] = [];
+  const notices = [...window.notices];
   if (filters.gene) {
     clauses.push(
       resolvedGene
@@ -230,12 +259,32 @@ export function variants(
     ['criterion_met', 'met', filters.criterion_met],
     ['criterion_not_met', 'not_met', filters.criterion_not_met],
   ] as const) {
-    if (code !== undefined)
+    if (code === undefined) continue;
+    if (filters.any_strength && !code.includes('_')) {
+      // In SQLite's binary collation, the character immediately after "_" is "`".
+      const bounds = [direction, code, direction, `${code}_`, `${code}\``];
+      const matchingCriteria = `
+        SELECT code, uuid FROM variant_criterion WHERE direction = ? AND code = ?
+        UNION ALL
+        SELECT code, uuid FROM variant_criterion WHERE direction = ? AND code >= ? AND code < ?
+      `;
+      const matched = view.db
+        .prepare(`SELECT DISTINCT code FROM (${matchingCriteria}) ORDER BY code`)
+        .all(...bounds);
+      const codes = matched.map((row) => z.string().parse(row.code));
+      if (codes.length) notices.push(`${name} ${code} matched these codes: ${codes.join(', ')}.`);
+      clauses.push({
+        name,
+        sql: `uuid IN (SELECT uuid FROM (${matchingCriteria}))`,
+        bindings: bounds,
+      });
+    } else {
       clauses.push({
         name,
         sql: 'uuid IN (SELECT uuid FROM variant_criterion WHERE direction = ? AND code = ?)',
         bindings: [direction, code],
       });
+    }
   }
   switch (resolution?.resolved_via) {
     case 'mirror_hgvs':
@@ -296,7 +345,6 @@ export function variants(
       ...(filters.fields.includes('pmids') && { pmids }),
     };
   });
-  const notices = [...window.notices];
   if (count === 0) {
     if (emptyFilters.includes('gene'))
       notices.push(
@@ -307,6 +355,9 @@ export function variants(
         ? `Filters with no matches: ${emptyFilters.join(', ')}.`
         : 'The selected filters have no matches in combination.',
     );
+    if (emptyFilters.includes('criterion_met') || emptyFilters.includes('criterion_not_met')) {
+      notices.push('Call clingen_list_reference with topic criterion_codes for observed codes.');
+    }
     notices.push(
       'Relax the unmatched filters in clingen_search_variant_classifications or try an exact CAid, ClinVar Variation ID, or HGVS.',
     );

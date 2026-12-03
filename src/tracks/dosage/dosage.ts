@@ -4,6 +4,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import type { Cohort, SqlDb } from '../../store/contracts.js';
 import { type DosageInput, ftpDosage, mondoTitles, webDosage } from './dosage-input.js';
 import {
+  containingRegion,
   type DosageAssembly,
   type DosageRecord,
   dosageAssemblies,
@@ -203,6 +204,80 @@ export function readDosageRecord(row: Record<string, unknown>): DosageRecord {
   return dosageRow.parse(JSON.parse(z.string().parse(row.record_json)));
 }
 
+const containingRegionRow = containingRegion.extend({ gene_id: z.string() });
+
+/** Match any mapped gene location against same-chromosome regions in one query per result batch. */
+export function readContainingRegions(
+  db: SqlDb,
+  assembly: DosageAssembly,
+  geneIds: readonly string[],
+) {
+  const result = new Map<string, z.infer<typeof containingRegion>[]>();
+  if (!geneIds.length) return result;
+  const rows = db
+    .prepare(`
+    WITH matches AS (
+      SELECT DISTINCT g.entity_id AS gene_id, r.entity_id AS region_id
+      FROM json_each(?) wanted
+      CROSS JOIN dosage_location g ON g.assembly = ? AND g.kind = 'gene' AND g.entity_id = wanted.value
+      CROSS JOIN dosage_location r ON r.assembly = g.assembly AND r.chromosome = g.chromosome
+        AND r.kind = 'region' AND r.start <= g.start AND r.end >= g.end
+    )
+    SELECT m.gene_id, m.region_id AS isca_id,
+      json_extract(d.record_json, '$.region_name') AS region_name,
+      json_extract(d.record_json, '$.hi.code') AS hi_code,
+      json_extract(d.record_json, '$.ts.code') AS ts_code,
+      json_extract(d.record_json, '$.report_url') AS report_url
+    FROM matches m
+    JOIN dosage_entity d ON d.assembly = ? AND d.kind = 'region' AND d.entity_id = m.region_id
+    ORDER BY m.gene_id, m.region_id`)
+    .all(JSON.stringify(geneIds), assembly, assembly);
+  for (const row of rows) {
+    const { gene_id, ...region } = containingRegionRow.parse(row);
+    const regions = result.get(gene_id);
+    if (regions) regions.push(region);
+    else result.set(gene_id, [region]);
+  }
+  return result;
+}
+
+const qualifyingDosageCodes = ['2', '3'];
+
+/** Read all available unmapped curations with grade 2 or 3 for either dosage direction. */
+export function readUnmappedCurations(db: SqlDb, assembly: DosageAssembly) {
+  const rows = db
+    .prepare(`
+    WITH qualifying AS (
+      SELECT DISTINCT kind, entity_id
+      FROM dosage_assertion
+      WHERE assembly = ? AND (hi_code IN (?, ?) OR ts_code IN (?, ?))
+    )
+    SELECT d.record_json
+    FROM qualifying q
+    CROSS JOIN dosage_entity d ON d.assembly = ? AND d.kind = q.kind AND d.entity_id = q.entity_id
+    WHERE NOT EXISTS (
+        SELECT 1 FROM dosage_location l
+        WHERE l.assembly = d.assembly AND l.kind = d.kind AND l.entity_id = d.entity_id
+      )
+    ORDER BY d.kind, d.entity_id`)
+    .all(assembly, ...qualifyingDosageCodes, ...qualifyingDosageCodes, assembly);
+  return rows.map((row) => {
+    const { kind, gene, hgnc_id, isca_id, region_name, assertions } = readDosageRecord(row);
+    return {
+      kind,
+      gene,
+      hgnc_id,
+      isca_id,
+      region_name,
+      assertions: assertions.flatMap(({ source, hi, ts }) =>
+        qualifyingDosageCodes.some((code) => code === hi.code || code === ts.code)
+          ? [{ source, hi_code: hi.code, ts_code: ts.code }]
+          : [],
+      ),
+    };
+  });
+}
+
 type Entry = {
   source: DosageRecord['assertions'][number]['source'];
   hi: Pick<DosageRecord['hi'], 'code' | 'canonical_label'>;
@@ -211,25 +286,25 @@ type Entry = {
 };
 
 /** Read GRCh38 and web findings for canonical HGNC genes in one batch. */
-export function geneDosage(db: SqlDb, ids: readonly string[]): Map<string, Entry[]> {
-  const result = new Map<string, Entry[]>();
+export function geneDosage(db: SqlDb, ids: readonly string[]) {
+  const result = new Map<string, { entityId: string; assertions: Entry[] }>();
   if (!ids.length) return result;
   const bindings = ids.map(() => '?').join(',');
   for (const row of db
-    .prepare(`SELECT record_json FROM dosage_entity WHERE assembly = 'GRCh38'
+    .prepare(`SELECT entity_id, record_json FROM dosage_entity WHERE assembly = 'GRCh38'
     AND hgnc_id IN (${bindings}) ORDER BY entity_id`)
     .all(...ids)) {
     const item = readDosageRecord(row);
     if (!item.hgnc_id) continue;
-    result.set(
-      item.hgnc_id,
-      item.assertions.map(({ source, hi, ts, evaluation_date }) => ({
+    result.set(item.hgnc_id, {
+      entityId: z.string().parse(row.entity_id),
+      assertions: item.assertions.map(({ source, hi, ts, evaluation_date }) => ({
         source,
         hi: { code: hi.code, canonical_label: hi.canonical_label },
         ts: { code: ts.code, canonical_label: ts.canonical_label },
         evaluation_date,
       })),
-    );
+    });
   }
   return result;
 }

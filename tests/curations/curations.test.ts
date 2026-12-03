@@ -1,6 +1,7 @@
 /** @fileoverview Publisher download through SQLite and MCP result tests for ClinGen curations. */
 
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -205,6 +206,218 @@ describe('gene validity', () => {
 });
 
 describe('dosage sensitivity', () => {
+  it('reports each containing region on the selected assembly once without changing gene scores', async () => {
+    const regionRow = z.string().parse(sourceBodies.dosage_region_grch38.split('\n').at(-1));
+    bodies.dosage_region_grch38 = [
+      sourceBodies.dosage_region_grch38.replace('chrX:200-250', 'chrY:100-200'),
+      regionRow.replace('ISCA-1', 'ISCA-2'),
+      regionRow.replace('ISCA-1', 'ISCA-3').replace('chrX:200-250', 'chr2:100-200'),
+    ].join('\n');
+    const [, , alphaRow] = sourceBodies.dosage_gene_grch38.split('\n');
+    const secondContainedLocation = z
+      .string()
+      .parse(alphaRow)
+      .replace('chrX:100-200', 'chrY:101-199');
+    bodies.dosage_gene_grch38 += `\n${secondContainedLocation}`;
+    await populate();
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA', 'GAMMA'] }),
+      dosage.output,
+    );
+    const region = {
+      isca_id: 'ISCA-1',
+      region_name: 'Example region',
+      hi_code: null,
+      ts_code: '-1',
+      report_url: 'https://search.clinicalgenome.org/kb/gene-dosage/region/ISCA-1',
+    };
+    expect(result).toMatchObject({
+      items: [
+        { gene: 'OLDALPHA', hi: { code: '30' }, ts: { code: '40' }, containing_regions: [region] },
+        { gene: 'GAMMA', locations: null, containing_regions: [] },
+      ],
+      sources: expect.arrayContaining([
+        expect.objectContaining({ id: 'dosage_region_grch38', generation: 1 }),
+      ]),
+    });
+    const inventory = success(
+      await runToolContract(lookup, { genes: ['ALPHA', 'DELTA'] }),
+      lookup.output,
+    );
+    expect(inventory.items).toMatchObject([
+      { dosage: { status: 'curated', complete: true, containing_regions: [region] } },
+      { dosage: { status: 'not_curated', complete: true, containing_regions: [] } },
+    ]);
+    const linked = success(
+      await runToolContract(dosage, { mode: 'gene', assembly: 'GRCh37', genes: ['ALPHA'] }),
+      dosage.output,
+    );
+    expect(linked.items).toMatchObject([{ gene: 'OLDALPHA', containing_regions: [] }]);
+  });
+
+  it('reports containment unavailable when the region feed is missing', async () => {
+    delete bodies.dosage_region_grch38;
+    await refreshMirror();
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      dosage.output,
+    );
+    expect(result).toMatchObject({
+      coverage_complete: true,
+      items: [{ containing_regions: null }],
+    });
+    const inventory = success(await runToolContract(lookup, { genes: ['ALPHA'] }), lookup.output);
+    expect(inventory.items).toMatchObject([
+      { dosage: { complete: true, containing_regions: null } },
+    ]);
+  });
+
+  it('reports overlap only for matched locations and returns assembly-wide unmapped score pairs', async () => {
+    const region = z.string().parse(sourceBodies.dosage_region_grch38.split('\n').at(-1));
+    const unmapped = region.replace('ISCA-1', 'ISCA-2').replace('chrX:200-250\t\t', 'tbd\t\t2');
+    bodies.dosage_region_grch38 = [sourceBodies.dosage_region_grch38, unmapped].join('\n');
+    bodies.dosage_web = sourceBodies.dosage_web.replace(
+      'Dosage Sensitivity Unlikely for Haploinsufficiency',
+      'Sufficient Evidence for Haploinsufficiency',
+    );
+    const beta = z.string().parse(sourceBodies.dosage_gene_grch38.split('\n').at(-1));
+    bodies.dosage_gene_grch38 = sourceBodies.dosage_gene_grch38.replace(
+      beta,
+      beta.replace('tbd\t\t', 'tbd\t\t2'),
+    );
+    bodies.dosage_web +=
+      '\n"BETA","HGNC:200","No Evidence for Haploinsufficiency","Sufficient Evidence for Triplosensitivity","","2025-01-03"';
+    await populate();
+    const interval = {
+      mode: 'interval',
+      assembly: 'GRCh38',
+      chromosome: 'X',
+      start: 100,
+      end: 200,
+    } as const;
+    const first = success(await runToolContract(dosage, { ...interval, limit: 1 }), dosage.output);
+    const unmappedCurations = [
+      {
+        kind: 'gene',
+        hgnc_id: 'HGNC:200',
+        gene: 'BETA',
+        assertions: [
+          { source: 'dosage_web', hi_code: '0', ts_code: '3' },
+          { source: 'dosage_gene_grch38', hi_code: '2', ts_code: '-1' },
+        ],
+      },
+      {
+        kind: 'gene',
+        hgnc_id: 'HGNC:300',
+        gene: 'GAMMA',
+        assertions: [{ source: 'dosage_web', hi_code: '3', ts_code: null }],
+      },
+      {
+        kind: 'region',
+        isca_id: 'ISCA-2',
+        region_name: 'Example region',
+        assertions: [{ source: 'dosage_region_grch38', hi_code: '2', ts_code: '-1' }],
+      },
+    ];
+    expect(first).toMatchObject({
+      total: 2,
+      items: [
+        {
+          locations: [{ chromosome: 'chrX' }, { chromosome: 'chrY' }],
+          overlap: [{ chromosome: 'chrX', start: 100, end: 200, bases: 101, extent: 'complete' }],
+        },
+      ],
+      unmapped_curations: unmappedCurations,
+    });
+    const second = success(
+      await runToolContract(dosage, { ...interval, cursor: first.next_cursor ?? '', limit: 1 }),
+      dosage.output,
+    );
+    expect(second).toMatchObject({
+      items: [
+        {
+          isca_id: 'ISCA-1',
+          overlap: [{ chromosome: 'chrX', start: 200, end: 250, bases: 1, extent: 'partial' }],
+        },
+      ],
+      unmapped_curations: unmappedCurations,
+    });
+    const filtered = success(
+      await runToolContract(dosage, { ...interval, hi_code: '2' }),
+      dosage.output,
+    );
+    expect(filtered).toMatchObject({ total: 0, items: [], unmapped_curations: unmappedCurations });
+    expect(filtered.notices.join(' ')).toContain(
+      'do not occur in any single matching source assertion',
+    );
+  });
+
+  it('accepts released gene cursors and binds newly issued cursors to region generations', async () => {
+    await populate();
+    const genes = ['ALPHA', 'BETA', 'GAMMA'];
+    const generation = JSON.stringify([
+      ['dosage_gene_grch38', 1],
+      ['dosage_web', 1],
+      ['hgnc', 1],
+      ['mondo_titles', 1],
+    ]);
+    const signature = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'clingen_get_dosage_sensitivity',
+          { mode: 'gene', assembly: 'GRCh38', genes },
+          generation,
+        ]),
+      )
+      .digest('base64url');
+    const cursor = Buffer.from(JSON.stringify([1, signature, ['gene', 'HGNC:100']])).toString(
+      'base64url',
+    );
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes, cursor, limit: 1 }),
+      dosage.output,
+    );
+    expect(result).toMatchObject({ total: 3, has_more: true, items: [{ hgnc_id: 'HGNC:200' }] });
+    const nextCursor = z.string().parse(result.next_cursor);
+    const nextPage = success(
+      await runToolContract(dosage, { mode: 'gene', genes, cursor: nextCursor, limit: 1 }),
+      dosage.output,
+    );
+    expect(nextPage).toMatchObject({
+      total: 3,
+      has_more: false,
+      next_cursor: null,
+      items: [{ hgnc_id: 'HGNC:300' }],
+    });
+    bodies.dosage_region_grch38 = sourceBodies.dosage_region_grch38.replace(
+      'Example region',
+      'New region name',
+    );
+    await refreshMirror();
+    failure(
+      await runToolContract(dosage, { mode: 'gene', genes, cursor: nextCursor, limit: 1 }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+    const legacyPage = success(
+      await runToolContract(dosage, { mode: 'gene', genes, cursor, limit: 1 }),
+      dosage.output,
+    );
+    expect(legacyPage).toMatchObject({ items: [{ hgnc_id: 'HGNC:200' }] });
+    bodies.dosage_gene_grch38 = sourceBodies.dosage_gene_grch38.replace(
+      'chrX:100-200',
+      'chrX:100-190',
+    );
+    await refreshMirror();
+    failure(
+      await runToolContract(dosage, { mode: 'gene', genes, cursor, limit: 1 }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_cursor',
+      'without a cursor',
+    );
+  });
+
   it('reports partial interval coverage when genes lack coordinates even on a mapped hit', async () => {
     await populate();
     const result = success(
@@ -221,6 +434,7 @@ describe('dosage sensitivity', () => {
       total: 1,
       coverage_complete: false,
       items: [{ gene: 'OLDALPHA' }],
+      unmapped_curations: [],
     });
     expect(result.notices.join(' ')).toContain('lack coordinates');
   });
@@ -242,6 +456,7 @@ describe('dosage sensitivity', () => {
         dosage.output,
       );
       expect(result.coverage_complete).toBe(assembly === 'GRCh37');
+      expect(result).toMatchObject({ unmapped_curations: [] });
       if (assembly === 'GRCh38') expect(result.notices.join(' ')).toContain('lack coordinates');
     }
   });
@@ -263,6 +478,7 @@ describe('dosage sensitivity', () => {
       total: 1,
       coverage_complete: false,
       items: [{ gene: 'OLDALPHA' }],
+      unmapped_curations: [],
     });
     expect(result.notices.join(' ')).toContain('available membership sources');
   });
@@ -472,6 +688,7 @@ describe('dosage sensitivity', () => {
       has_more: false,
       next_cursor: null,
       coverage_complete: false,
+      unmapped_curations: [],
     });
     expect(pastEnd.notices.join(' ')).toContain('lack coordinates');
     expect(pastEnd.notices.join(' ')).not.toContain('dosage effect remains unknown');

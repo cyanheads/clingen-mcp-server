@@ -4,7 +4,7 @@ description: Use clingen_* tools to trace ClinGen gene–disease, dosage, action
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -30,7 +30,7 @@ When a gene has several assertions, use `clingen_get_gene_validity` to narrow by
 
 ### Copy-number overlap
 
-Run an interval search for a CNV even if the gene inventory already shows dosage findings. Inspect both gene and region results. Check the unfiltered overlap before concluding that no curation overlaps a score-filtered CNV. A combined HI and TS filter requires both codes on the same source assertion. An uncovered coordinate or partial source coverage limits an absence claim. A mapped overlap alone leaves the CNV's dosage effect unresolved.
+Run an interval search for a CNV even if the gene inventory already shows dosage findings. Inspect both gene and region results. Check the unfiltered overlap before concluding that no curation overlaps a score-filtered CNV. A combined HI and TS filter requires both codes on the same source assertion. An uncovered coordinate or partial source coverage limits an absence claim. A mapped overlap alone leaves the CNV's dosage effect unresolved. Attribute a containing region’s scores to its ISCA curation. For interval searches, check overlap separately for each reported location and use the assembly-wide unmapped list to identify high-scoring curations the interval search could not test.
 
 ### Actionability
 
@@ -38,6 +38,6 @@ When the inventory identifies a curation, retrieve it in its own working-group c
 
 ### Variant evidence
 
-When starting from HGVS, preserve the accession, version, and expression spelling. Use the reported resolution to distinguish an exact mirror match, an Allele Registry match, and an unregistered allele. A Registry failure leaves resolution unavailable. If you have a CAid or ClinVar Variation ID, search by that identifier. Confirm the selected classification's condition, panel, and retraction status before quoting it. Excluding retractions keeps records whose status is unknown.
+When starting from HGVS, preserve the accession, version, and expression spelling. Use the reported resolution to distinguish an exact mirror match, an Allele Registry match, and an unregistered allele. If the Registry identifies a protein allele, use a known nucleotide HGVS, CAid or ClinVar Variation ID to continue. A Registry failure leaves resolution unavailable. If you have a CAid or ClinVar Variation ID, search by that identifier. Confirm the selected classification's condition, panel, and retraction status before quoting it. Excluding retractions keeps records whose status is unknown.
 
-Use the detail result's evidence status before interpreting criteria. A mirror header can be available when the live evidence is unavailable, even after a live 404. Only a live result with an empty assessment array supports saying that no criterion assessments were returned. When interpreting a criterion strength suffix, follow that classification's guideline link for the panel-specific rule.
+Use the detail result's evidence status before interpreting criteria. A mirror header can be available when the live evidence is unavailable, even after a live 404. Only a live result with an empty assessment array supports saying that no criterion assessments were returned. To find all observed strengths of a criterion, start with a bare code and `any_strength: true`. Use the `criterion_codes` topic for exact spellings and direction-specific counts. When interpreting a criterion strength suffix, follow that classification's guideline link for the panel-specific rule.

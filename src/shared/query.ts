@@ -84,6 +84,8 @@ interface PageOptions {
   filters: unknown;
   generation: string;
   keyTypes: readonly ('string' | 'number')[];
+  legacyFilters?: unknown;
+  legacyGeneration?: string | undefined;
   maxLimit: number;
   tool: string;
 }
@@ -107,9 +109,11 @@ export function pageWindow(
     requested > limit
       ? [`Requested ${requested} rows. This tool returns at most ${limit} per page.`]
       : [];
-  const signature = createHash('sha256')
-    .update(JSON.stringify([options.tool, options.filters, options.generation]))
-    .digest('base64url');
+  const bind = (filters: unknown, generation: string) =>
+    createHash('sha256')
+      .update(JSON.stringify([options.tool, filters, generation]))
+      .digest('base64url');
+  const signature = bind(options.filters, options.generation);
   let after: (string | number)[] | null = null;
   if (input.cursor) {
     try {
@@ -117,7 +121,13 @@ export function pageWindow(
       if (bytes.toString('base64url') !== input.cursor) throw new Error('Invalid encoding');
       const [, bound, keys] = cursorSchema.parse(JSON.parse(bytes.toString('utf8')));
       if (
-        bound !== signature ||
+        (bound !== signature &&
+          ((options.legacyFilters === undefined && options.legacyGeneration === undefined) ||
+            bound !==
+              bind(
+                options.legacyFilters ?? options.filters,
+                options.legacyGeneration ?? options.generation,
+              ))) ||
         keys.length !== options.keyTypes.length ||
         keys.some((k, i) => typeof k !== options.keyTypes[i])
       ) {

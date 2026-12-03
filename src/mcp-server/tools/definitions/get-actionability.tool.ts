@@ -1,10 +1,6 @@
 /** src/mcp-server/tools/definitions/get-actionability.tool.ts — search ClinGen intervention scores and consensus. */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  JsonRpcErrorCode,
-  serviceUnavailable,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   ftsTokens,
   metadataShape,
@@ -12,16 +8,22 @@ import {
   pageWindow,
   sourceMeta,
 } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import { actionabilitySources } from '../../../tracks/actionability/actionability.js';
 import { actionabilityAssertions } from '../../../tracks/actionability/assertions.js';
 import { curationSchema } from '../../../tracks/actionability/curation.js';
-import { type Predicate, predicateWhere } from '../../../tracks/curation-query.js';
+import {
+  geneChoices,
+  geneChoicesText,
+  normalizeMondoAlias,
+  type Predicate,
+  predicateWhere,
+} from '../../../tracks/curation-query.js';
 
 const selectors = z.object({
   gene: optionalText.describe('HGNC symbol or HGNC ID.'),
   condition: optionalText.describe(
-    'MONDO ID, six-digit OMIM ID, or words in the condition name. With consensus, text matches the subject’s disease name. To select a whole curation by identity, use curation_id.',
+    'MONDO ID in MONDO: or MONDO_ form, six-digit OMIM ID, or words in the condition name. With consensus, text matches the subject’s disease name. To select a whole curation by identity, use curation_id.',
   ),
   curation_id: optionalText.describe('ClinGen Actionability identifier, such as AC133.'),
   consensus: optionalText.describe(
@@ -110,6 +112,7 @@ export const getActionability = tool('clingen_get_actionability', {
   ],
   handler(input) {
     const { limit: requested, cursor, ...filters } = input;
+    if (filters.condition !== undefined) filters.condition = normalizeMondoAlias(filters.condition);
     if (!filters.gene && !filters.condition && !filters.curation_id && !filters.consensus)
       throw validationError('Supply a gene, condition, curation ID or consensus.', {
         reason: 'invalid_filter',
@@ -129,14 +132,14 @@ export const getActionability = tool('clingen_get_actionability', {
     return readView((view) => {
       const sourceIds = [...new Set(contexts.flatMap((c) => actionabilitySources(c)))];
       if (!contexts.some((c) => view.ready([`actionability_${c}`])))
-        throw serviceUnavailable('No requested Actionability summary is available.', {
-          reason: 'mirror_unavailable',
-        });
+        throw mirrorUnavailable(view, 'No requested Actionability summary is available.');
+      const canonicalCondition = filters.condition?.replace(/^mondo:(\d{7})$/i, 'MONDO:$1');
       const page = pageWindow(
         { limit: requested, cursor },
         {
           tool: 'actionability',
-          filters,
+          filters: { ...filters, condition: canonicalCondition },
+          ...(filters.condition !== canonicalCondition && { legacyFilters: filters }),
           generation: view.generation(sourceIds),
           defaultLimit: 10,
           maxLimit: 100,
@@ -163,10 +166,10 @@ export const getActionability = tool('clingen_get_actionability', {
       if (filters.gene) {
         const [resolved] = view.resolveGenes([filters.gene]);
         if (resolved && 'candidates' in resolved)
-          throw validationError('The gene symbol is ambiguous. Retry with an HGNC ID.', {
-            reason: 'invalid_filter',
-            candidates: resolved.candidates,
-          });
+          throw validationError(
+            `The gene symbol is ambiguous. Retry with an HGNC ID: ${geneChoicesText(resolved.candidates)}.`,
+            { reason: 'invalid_filter', ...geneChoices(resolved.candidates) },
+          );
         pairs.push({
           name: 'gene',
           sql: '(p.hgnc=? OR p.gene=?)',

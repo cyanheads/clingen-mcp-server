@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { databaseError } from '@cyanheads/mcp-ts-core/errors';
+import { databaseError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { Cohort, ReadView, SourceId, SourceStatus, SqlDb } from './contracts.js';
 import { type Candidate, downloadSource, sourceUrls } from './download-source.js';
 import { hgncSchema, rebuildHgnc } from './rebuild-hgnc.js';
@@ -190,12 +190,28 @@ export function readView<T>(callback: (view: ReadView) => T): T {
           ),
         ready: (ids) => ids.every((id) => rows.get(id)?.generation != null),
         resolveGenes: (inputs) => resolveGenes(db, inputs),
+        refreshInProgress() {
+          const lease = db.prepare('SELECT expires_ms FROM mirror_lease WHERE id = 1').get();
+          if (!lease) throw new Error('The ClinGen mirror lease record is missing');
+          return Number(lease.expires_ms) > configured().now();
+        },
       });
     });
   } catch (cause) {
     if (/^(SQLITE_|ERR_SQLITE_)/.test(sqliteCode(cause))) throw mirrorDatabaseError(cause);
     throw cause;
   }
+}
+
+/** Add a polling interval only while a worker holds the refresh lease in this read snapshot. */
+export function mirrorUnavailable(view: ReadView, message: string) {
+  if (!view.refreshInProgress())
+    return serviceUnavailable(message, { reason: 'mirror_unavailable' });
+  return serviceUnavailable(`${message} A mirror refresh is in progress.`, {
+    reason: 'mirror_unavailable',
+    retryAfter: 5,
+    recovery: { hint: 'Retry the request after the indicated delay.' },
+  });
 }
 
 function acquire(db: SqlDb, owner: string, now: number): number | undefined {

@@ -1,8 +1,10 @@
 /** src/mcp-server/tools/definitions/search-variant-classifications.tool.ts — Evidence Repository discovery. */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { metadataShape, optionalText } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
+import type { ReadView } from '../../../store/contracts.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
+import { normalizeMondoAlias } from '../../../tracks/curation-query.js';
 import {
   classificationsSources,
   variantHeaderSchema,
@@ -43,7 +45,9 @@ const filterShape = {
   hgvs: text.describe(
     'An exact accession-qualified HGVS expression, with its reference version where applicable. On a mirror miss, a standalone expression is sent as the hgvs parameter to the ClinGen Allele Registry.',
   ),
-  condition: optionalText.describe('Exact MONDO ID or literal condition name tokens.'),
+  condition: optionalText.describe(
+    'MONDO ID in MONDO: or MONDO_ form, or literal condition name tokens.',
+  ),
   classification: optionalText.describe(
     'Pathogenic, Likely Pathogenic (LP), Uncertain Significance (VUS), Likely Benign (LB) or Benign. Case-insensitive.',
   ),
@@ -53,6 +57,12 @@ const filterShape = {
   criterion_not_met: optionalText.describe(
     'Exact unapplied ACMG/AMP criterion code, including any strength suffix.',
   ),
+  any_strength: z
+    .boolean()
+    .optional()
+    .describe(
+      'Expand bare criterion_met and criterion_not_met codes to all observed strengths. Defaults to exact matching. Suffixed codes stay exact. Use the criterion_codes reference topic for observed codes.',
+    ),
   vcep: optionalText.describe(
     'Exact Variant Curation Expert Panel name from clingen_list_reference with topic vceps. Case-insensitive.',
   ),
@@ -113,6 +123,10 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         criterion_not_met: text.describe(
           'Normalized criterion code to match among criteria not met.',
         ),
+        any_strength: z
+          .literal(true)
+          .optional()
+          .describe('Whether the search expanded at least one bare criterion code.'),
         vcep: text.describe('Normalized expert panel name supplied for the search.'),
         exclude_retracted: z.boolean().describe('Whether explicitly retracted rows were excluded.'),
         fields: z.array(variantFields).describe('Additional fields selected for this page.'),
@@ -126,7 +140,9 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       .describe(
         'Selectors that individually matched zero rows when the combined search was empty.',
       ),
-    notices: z.array(z.string()).describe('Clamping notes or guidance for an empty search.'),
+    notices: z
+      .array(z.string())
+      .describe('Criterion expansions, clamping notes or guidance for an empty search.'),
     coverage: z
       .object({
         gene_count: z
@@ -147,7 +163,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A classification selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects an HGVS expression.',
+      when: 'A selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects an HGVS expression or resolves it to a protein allele.',
       recovery: 'Check the accepted selector forms in the tool input schema.',
     },
     {
@@ -181,16 +197,17 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     },
   ],
   async handler(input, ctx) {
-    const { limit, cursor, ...supplied } = input;
+    const { limit, cursor, any_strength, ...supplied } = input;
     const gene =
       supplied.gene &&
       (digits.test(supplied.gene) ? `HGNC:${supplied.gene}` : supplied.gene.toUpperCase());
     const caid = supplied.caid?.toUpperCase();
+    const conditionInput = normalizeMondoAlias(supplied.condition);
     const condition =
-      supplied.condition &&
-      (/^mondo:/i.test(supplied.condition)
-        ? supplied.condition.toUpperCase()
-        : supplied.condition.toLowerCase());
+      conditionInput &&
+      (/^mondo:/i.test(conditionInput)
+        ? conditionInput.toUpperCase()
+        : conditionInput.toLowerCase());
     const assertion = supplied.classification?.toLowerCase();
     let clinvar = supplied.clinvar_variation_id;
     if (clinvar && !digits.test(clinvar)) {
@@ -212,6 +229,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       gene,
       caid,
       condition,
+      hgvs: supplied.hgvs?.trim() ? supplied.hgvs : undefined,
       clinvar_variation_id: clinvar,
       classification: assertion && (classificationAliases.get(assertion) ?? assertion),
       criterion_met: supplied.criterion_met?.toUpperCase(),
@@ -219,6 +237,12 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       vcep: supplied.vcep?.toLowerCase(),
       fields: [...new Set(supplied.fields)].sort(),
     };
+    if (
+      any_strength &&
+      [filters.criterion_met, filters.criterion_not_met].some((code) => code && !code.includes('_'))
+    ) {
+      filters.any_strength = true;
+    }
     const { hgvs, classification: normalizedAssertion } = filters;
     if (
       ![
@@ -259,11 +283,12 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
       throw ctx.fail('invalid_filter', 'For limit, use a positive integer page size.');
     }
-    const requireSnapshot = (isReady: boolean) => {
+    const requireSnapshot = (view: ReadView, isReady: boolean) => {
       if (!isReady)
-        throw serviceUnavailable('The Evidence Repository classification mirror is unavailable.', {
-          reason: 'mirror_unavailable',
-        });
+        throw mirrorUnavailable(
+          view,
+          'The Evidence Repository classification mirror is unavailable.',
+        );
     };
     const local = readView((view) => {
       const ready = view.ready(['classifications']);
@@ -273,7 +298,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
             'invalid_filter',
             'For hgvs, use a standalone accession-qualified HGVS expression.',
           );
-        requireSnapshot(ready);
+        requireSnapshot(view, ready);
         resolveVariantGene(view, gene);
         return {
           kind: 'registry' as const,
@@ -281,7 +306,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
           generation: view.generation(classificationsSources),
         };
       }
-      requireSnapshot(ready);
+      requireSnapshot(view, ready);
       return {
         kind: 'local' as const,
         result: variants(view, filters, hgvs ? { resolved_via: 'mirror_hgvs' } : undefined, {
@@ -301,8 +326,17 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         },
       });
     }
+    if ('proteinAllele' in resolved) {
+      throw ctx.fail(
+        'invalid_filter',
+        `The Allele Registry resolved hgvs to protein allele ${resolved.proteinAllele}. Live classification search requires a nucleotide allele.`,
+        {
+          recovery: { hint: 'Search by nucleotide HGVS, CAid or ClinVar Variation ID.' },
+        },
+      );
+    }
     return readView((view) => {
-      requireSnapshot(view.ready(['classifications']));
+      requireSnapshot(view, view.ready(['classifications']));
       if (cursor && local.generation !== view.generation(classificationsSources)) {
         throw ctx.fail(
           'invalid_cursor',

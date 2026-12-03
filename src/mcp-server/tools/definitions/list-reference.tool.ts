@@ -2,7 +2,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { attribution, disclaimer, metadataShape, sourceMeta } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import { actionabilityAssertions } from '../../../tracks/actionability/assertions.js';
 import { dosageScores } from '../../../tracks/dosage/dosage-scores.js';
 import {
@@ -10,7 +10,7 @@ import {
   validityMoi,
   validityPanels,
 } from '../../../tracks/validity/validity.js';
-import { variantPanels } from '../../../tracks/variants/variant-queries.js';
+import { variantCriterionCounts, variantPanels } from '../../../tracks/variants/variant-queries.js';
 
 const topic = z
   .enum([
@@ -20,13 +20,14 @@ const topic = z
     'actionability_assertions',
     'actionability_scores',
     'acmg_criteria',
+    'criterion_codes',
     'gceps',
     'vceps',
     'sources',
     'attribution',
   ])
   .describe(
-    'Reference topic. moi expands modes of inheritance, gceps lists Gene Curation Expert Panels and vceps lists Variant Curation Expert Panels.',
+    'Reference topic. criterion_codes lists observed ACMG/AMP codes with counts, moi expands modes of inheritance, gceps lists Gene Curation Expert Panels and vceps lists Variant Curation Expert Panels.',
   );
 const entry = z
   .object({
@@ -37,6 +38,20 @@ const entry = z
       .number()
       .optional()
       .describe('Number of records attributed to this panel, present for gceps and vceps.'),
+    met_count: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Number of classifications where the code was met, present for criterion_codes.'),
+    not_met_count: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Number of classifications where the code was not met, present for criterion_codes.',
+      ),
     ftp_label: z
       .string()
       .optional()
@@ -95,10 +110,14 @@ export const listReference = tool('clingen_list_reference', {
   input: z.object({ topic }),
   output: z.object({
     topic,
+    refresh_in_progress: z
+      .boolean()
+      .optional()
+      .describe('For the sources topic, whether a mirror refresh currently holds the lease.'),
     entries: z
       .array(entry)
       .describe(
-        'Definitions or panel counts for the selected topic. For sources, see the sources array.',
+        'Definitions, panel counts or criterion code counts for the selected topic. For sources, see the sources array.',
       ),
     ...metadataShape,
   }),
@@ -106,7 +125,8 @@ export const listReference = tool('clingen_list_reference', {
     {
       reason: 'mirror_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'A requested panel list has no active snapshot.',
+      thrownBy: 'service',
+      when: 'The requested panel list or criterion code list has no active snapshot.',
       recovery: 'Inspect the sources topic and initialize or refresh the mirror.',
     },
     {
@@ -117,7 +137,7 @@ export const listReference = tool('clingen_list_reference', {
       recovery: 'Check the mirror directory and run clingen-mcp-server mirror:verify.',
     },
   ],
-  handler({ topic }, ctx) {
+  handler({ topic }) {
     return readView((view) => {
       let entries: z.infer<typeof entry>[] = [];
       switch (topic) {
@@ -143,13 +163,20 @@ export const listReference = tool('clingen_list_reference', {
           break;
         }
         case 'gceps':
+        case 'criterion_codes':
         case 'vceps': {
           const source = topic === 'gceps' ? 'validity' : 'classifications';
           if (!view.ready([source]))
-            throw ctx.fail(
-              'mirror_unavailable',
-              'The requested panel list has no active snapshot.',
+            throw mirrorUnavailable(
+              view,
+              topic === 'criterion_codes'
+                ? 'The requested criterion code list has no active snapshot.'
+                : 'The requested panel list has no active snapshot.',
             );
+          if (topic === 'criterion_codes') {
+            entries = variantCriterionCounts(view).map((row) => ({ ...row, label: row.code }));
+            break;
+          }
           const panels = topic === 'gceps' ? validityPanels(view.db) : variantPanels(view);
           entries = panels.map(({ name, count }) => ({ code: name, label: name, count }));
           break;
@@ -158,7 +185,12 @@ export const listReference = tool('clingen_list_reference', {
           entries = [{ code: 'CC0', label: attribution, detail: disclaimer }];
           break;
         case 'sources':
-          break;
+          return {
+            topic,
+            entries,
+            refresh_in_progress: view.refreshInProgress(),
+            ...sourceMeta(view),
+          };
       }
       return { topic, entries, ...sourceMeta(view) };
     });

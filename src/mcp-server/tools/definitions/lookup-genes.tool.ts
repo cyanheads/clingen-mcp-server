@@ -1,9 +1,11 @@
 /** src/mcp-server/tools/definitions/lookup-genes.tool.ts — batch inventory across the four ClinGen tracks. */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { metadataShape, sourceMeta } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
-import { geneDosage } from '../../../tracks/dosage/dosage.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
+import { geneChoices } from '../../../tracks/curation-query.js';
+import { dosageSources, geneDosage, readContainingRegions } from '../../../tracks/dosage/dosage.js';
+import { containingRegions } from '../../../tracks/dosage/dosage-record.js';
 import { geneValidity, validityRow } from '../../../tracks/validity/validity.js';
 import {
   geneVariantCounts,
@@ -44,6 +46,7 @@ const action = z
     context: z.string().describe('Adult or pediatric working group.'),
     curation_id: z.string().describe('Actionability curation ID.'),
     mondo: z.string().nullable().describe('Disease ID, where available.'),
+    disease: z.string().nullable().describe('Disease label for this pair, where available.'),
     consensus: z.string().nullable().describe('Panel consensus for this pair.'),
     retracted: z.boolean().describe('Whether this curation was retracted.'),
   })
@@ -61,6 +64,7 @@ const found = z
       .extend({
         assembly: z.literal('GRCh38').describe('Assembly used for the dosage overview.'),
         assertions: z.array(dosage).describe('Dosage findings for this gene.'),
+        containing_regions: containingRegions,
       })
       .describe('Dosage sensitivity inventory.'),
     actionability: scope
@@ -79,6 +83,16 @@ const missing = z
     input: z.string().describe('Requested identifier.'),
     reason: z.enum(['unknown_gene', 'ambiguous_symbol']).describe('Why the lookup failed.'),
     candidates: z.array(z.string()).describe('HGNC IDs associated with an ambiguous symbol.'),
+    candidate_details: z
+      .array(
+        z
+          .object({
+            hgnc_id: z.string().describe('Stable HGNC ID.'),
+            symbol: z.string().describe('Approved HGNC symbol.'),
+          })
+          .describe('One possible match for an ambiguous symbol.'),
+      )
+      .describe('Approved symbols and IDs for the same candidates.'),
     hint: z.string().describe('How to resolve this gene.'),
   })
   .describe('Unresolved gene with follow-up guidance.');
@@ -136,9 +150,7 @@ export const lookupGenes = tool('clingen_lookup_genes', {
   handler({ genes }) {
     return readView((view) => {
       if (!view.ready(['hgnc']))
-        throw serviceUnavailable('The HGNC identity snapshot is unavailable.', {
-          reason: 'mirror_unavailable',
-        });
+        throw mirrorUnavailable(view, 'The HGNC identity snapshot is unavailable.');
       const requested = genes.slice(0, 50);
       const resolutions = view.resolveGenes(requested);
       const unresolved = requested.filter((_, i) => resolutions[i] === null);
@@ -156,24 +168,38 @@ export const lookupGenes = tool('clingen_lookup_genes', {
         `)
             .all(JSON.stringify(unresolved)),
         );
+        const hitsByInput = Map.groupBy(hits, (hit) => hit.input);
         for (const [i, input] of requested.entries()) {
           if (resolutions[i] !== null) continue;
-          const candidates = hits.filter((hit) => hit.input === input);
+          const candidates = hitsByInput.get(input);
+          if (!candidates) continue;
           const [candidate] = candidates;
           if (candidates.length === 1 && candidate) resolutions[i] = candidate;
-          else if (candidates.length > 1)
-            resolutions[i] = { candidates: candidates.map(({ id }) => id) };
+          else resolutions[i] = { candidates };
         }
       }
       const ids = [...new Set(resolutions.flatMap((r) => (r && 'id' in r ? [r.id] : [])))];
       const validity = geneValidity(view.db, ids),
         dosages = geneDosage(view.db, ids),
         variants = geneVariantCounts(view, ids);
+      const [geneSource, regionSource, webSource] = dosageSources('GRCh38');
+      const containing = view.ready([geneSource, regionSource])
+        ? readContainingRegions(
+            view.db,
+            'GRCh38',
+            Array.from(dosages.values(), ({ entityId }) => entityId),
+          )
+        : null;
       const actions = new Map<string, z.infer<typeof action>[]>();
       if (ids.length) {
         const rows = view.db
           .prepare(
-            `SELECT p.hgnc AS hgnc_id,p.context,p.doc AS curation_id,p.mondo,p.consensus,c.withdrawn FROM action_pair p JOIN action_curation c ON c.context=p.context AND c.doc=p.doc WHERE p.hgnc IN (${ids.map(() => '?').join(',')}) ORDER BY p.context,p.doc,p.rowid`,
+            `SELECT p.hgnc AS hgnc_id,p.context,p.doc AS curation_id,p.mondo,
+                NULLIF(n.disease,'') AS disease,p.consensus,c.withdrawn
+              FROM action_pair p
+              JOIN action_curation c ON c.context=p.context AND c.doc=p.doc
+              LEFT JOIN action_names n ON n.rowid=p.rowid
+              WHERE p.hgnc IN (${ids.map(() => '?').join(',')}) ORDER BY p.context,p.doc,p.rowid`,
           )
           .all(...ids);
         for (const row of rows) {
@@ -185,7 +211,7 @@ export const lookupGenes = tool('clingen_lookup_genes', {
       }
       const ready = {
         validity: view.ready(['validity']),
-        dosage: view.ready(['dosage_gene_grch38', 'dosage_web']),
+        dosage: view.ready([geneSource, webSource]),
         actionability: view.ready(['actionability_adult', 'actionability_pediatric']),
         variants: view.ready(['classifications']),
       };
@@ -196,11 +222,11 @@ export const lookupGenes = tool('clingen_lookup_genes', {
             input,
             found: false as const,
             reason: r ? ('ambiguous_symbol' as const) : ('unknown_gene' as const),
-            candidates: r?.candidates ?? [],
+            ...geneChoices(r?.candidates ?? []),
             hint: 'Check the current symbol or retry with an explicit HGNC ID.',
           };
         const v = validity.get(r.id) ?? [],
-          d = dosages.get(r.id) ?? [],
+          d = dosages.get(r.id),
           a = actions.get(r.id) ?? [],
           vc = variants.get(r.id);
         return {
@@ -210,9 +236,10 @@ export const lookupGenes = tool('clingen_lookup_genes', {
           symbol: r.symbol,
           validity: { ...coverage(v.length, ready.validity), assertions: v },
           dosage: {
-            ...coverage(d.length, ready.dosage),
+            ...coverage(d?.assertions.length ?? 0, ready.dosage),
             assembly: 'GRCh38' as const,
-            assertions: d,
+            assertions: d?.assertions ?? [],
+            containing_regions: containing ? ((d && containing.get(d.entityId)) ?? []) : null,
           },
           actionability: { ...coverage(a.length, ready.actionability), pairs: a },
           variants: {

@@ -111,12 +111,13 @@ const registryRejection = z.object({
   errorType: z.string().trim().min(1),
   message: z.string().trim().min(1),
 });
+type RegistryResolution =
+  | HgvsResolution
+  | { rejected: z.infer<typeof registryRejection> }
+  | { proteinAllele: string };
 
 /** Resolves a local HGVS miss without treating unexpected responses as absent alleles. */
-export async function resolveHgvs(
-  hgvs: string,
-  signal: AbortSignal,
-): Promise<HgvsResolution | { rejected: z.infer<typeof registryRejection> }> {
+export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<RegistryResolution> {
   const url = new URL('https://reg.clinicalgenome.org/allele');
   url.searchParams.set('hgvs', hgvs);
   try {
@@ -129,10 +130,11 @@ export async function resolveHgvs(
       const identity = registryIdentity.safeParse(response.json);
       if (identity.success) {
         if (identity.data['@id'] === '_:CA') return { resolved_via: 'unresolved' };
-        const caid = /^https?:\/\/reg\.genome\.network\/allele\/(CA\d+)$/.exec(
+        const allele = /^https?:\/\/reg\.genome\.network\/allele\/((?:CA|PA)\d+)$/.exec(
           identity.data['@id'],
         )?.[1];
-        if (caid) return { resolved_via: 'allele_registry', caid };
+        if (allele?.startsWith('PA')) return { proteinAllele: allele };
+        if (allele) return { resolved_via: 'allele_registry', caid: allele };
       }
     }
   } catch (error) {

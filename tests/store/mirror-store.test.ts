@@ -215,6 +215,29 @@ describe('ClinGen mirror', () => {
     },
   );
 
+  it('reports a live refresh lease on cold reads until its expiry', async () => {
+    const expires = Date.parse(first) + 30_000;
+    readView(({ db }) =>
+      db.prepare('UPDATE mirror_lease SET expires_ms=? WHERE id=1').run(expires),
+    );
+    expect(await referenceData('sources')).toMatchObject({ refresh_in_progress: true });
+    const failure = await reference({ topic: 'gceps' });
+    expect(failure).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'mirror_unavailable', retryAfter: 5 } } },
+    });
+    expect(contentText(failure)).toContain('refresh is in progress');
+    expect(contentText(failure)).toContain('retry after 5');
+    expect(await referenceData('moi')).not.toHaveProperty('refresh_in_progress');
+    vi.setSystemTime(expires);
+    expect(await referenceData('sources')).toMatchObject({ refresh_in_progress: false });
+    const expired = await reference({ topic: 'gceps' });
+    expect(expired.structuredContent).not.toHaveProperty('error.data.retryAfter');
+    expect(contentText(expired)).toContain(
+      'Inspect the sources topic and initialize or refresh the mirror.',
+    );
+  });
+
   it('reports database failure with a recovery hint in both tool response surfaces', async () => {
     writeFileSync(join(directory, 'mirror.sqlite'), 'this is not a database');
     const result = await reference({ topic: 'sources' });
@@ -366,7 +389,7 @@ describe('ClinGen mirror', () => {
       expect(resolveGenes(['old', 'BETA', 'shared', ' 1 ', 'retired', 'OLD', 'hgnc:2'])).toEqual([
         alpha,
         beta,
-        ambiguous,
+        { candidates: [alpha, beta] },
         alpha,
         null,
         alpha,
@@ -386,6 +409,7 @@ describe('ClinGen mirror', () => {
     fetchSource.mockClear();
     const active = refreshMirror();
     try {
+      expect(await referenceData('sources')).toMatchObject({ refresh_in_progress: true });
       expect((await referenceData('gceps')).entries).toHaveLength(2);
       expect(await refreshMirror()).toMatchObject({ status: 'locked', updated: [] });
       expect(fetchSource.mock.calls.filter(([url]) => url === hgncUrl)).toHaveLength(1);

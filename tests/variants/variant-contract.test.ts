@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getVariantClassifications } from '@/mcp-server/tools/definitions/get-variant-classifications.tool.js';
+import { listReference } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchVariantClassifications } from '@/mcp-server/tools/definitions/search-variant-classifications.tool.js';
 import { closeStore, configureStore, refreshMirror } from '@/store/mirror-store.js';
 import { variantsCohort } from '@/tracks/variants/classifications.js';
@@ -257,6 +258,121 @@ it('projects selected TSV fields while preserving complete headers and HGNC evid
   expect(live).not.toHaveBeenCalled();
 });
 
+it('matches criterion codes exactly and reports standalone misses', async () => {
+  await seed();
+  const bare = await searchResult({ criterion_met: 'PS3' });
+  expect(bare.items.map(({ uuid }) => uuid)).toEqual([third]);
+  const suffixed = await searchResult({ criterion_met: 'ps3_strong' });
+  expect(suffixed.items.map(({ uuid }) => uuid)).toEqual([first]);
+  expect(await searchResult({ criterion_not_met: 'PS3' })).toMatchObject({
+    items: [],
+    total: 0,
+    empty_filters: ['criterion_not_met'],
+  });
+});
+
+it('expands observed criterion codes by direction and keeps exact continuations compatible', async () => {
+  classifications = mirrorBody()
+    .replace('"PS3_Strong,PP1"', '"PS3,PS3_Strong,PS30_Strong,PP1"')
+    .replace(
+      '"Likely Pathogenic"\t""\t""',
+      '"Likely Pathogenic"\t"PS3_Very Strong"\t"PS3_Moderate"',
+    );
+  await seed();
+  const input = { criterion_met: 'ps3', limit: 1 };
+  const exact = await searchResult(input);
+  expect(exact.total).toBe(2);
+  const exactCursor = requireCursor(exact.next_cursor);
+  expect((await searchResult({ ...input, any_strength: false })).next_cursor).toBe(exactCursor);
+  const lastExact = await searchResult({ ...input, any_strength: false, cursor: exactCursor });
+  expect(lastExact.items.map(({ uuid }) => uuid)).toEqual([third]);
+  expect(lastExact.next_cursor).toBeNull();
+
+  const expanded = { ...input, any_strength: true };
+  const page1 = await searchResult(expanded);
+  expect(page1).toMatchObject({
+    total: 3,
+    filters: { any_strength: true },
+    notices: ['criterion_met PS3 matched these codes: PS3, PS3_STRONG, PS3_VERY STRONG.'],
+  });
+  expect(page1.items.map(({ uuid }) => uuid)).toEqual([first]);
+  const cursor = requireCursor(page1.next_cursor);
+  const page2 = await searchResult({ ...expanded, cursor });
+  expect(page2.items.map(({ uuid }) => uuid)).toEqual([second]);
+  const page3 = await searchResult({ ...expanded, cursor: requireCursor(page2.next_cursor) });
+  expect(page3.items.map(({ uuid }) => uuid)).toEqual([third]);
+  expect(page3.next_cursor).toBeNull();
+  const capped = await searchResult({ ...expanded, exclude_retracted: true, limit: 501 });
+  expect(capped.limit).toBe(500);
+  expect(capped.items.map(({ uuid }) => uuid)).toEqual([first, second]);
+  const intersected = await searchResult({ ...expanded, criterion_not_met: 'PS3' });
+  expect(intersected.items.map(({ uuid }) => uuid)).toEqual([second]);
+  expect(intersected.notices).toContain('criterion_not_met PS3 matched these codes: PS3_MODERATE.');
+  const suffixed = await searchResult({ ...expanded, criterion_met: 'ps3_very strong' });
+  expect(suffixed.items.map(({ uuid }) => uuid)).toEqual([second]);
+  expect(suffixed.notices).toEqual([]);
+  const miss = await searchResult({ ...expanded, criterion_not_met: 'PS4' });
+  expect(miss.empty_filters).toEqual(['criterion_not_met']);
+  expect(miss.notices).toContain(
+    'Call clingen_list_reference with topic criterion_codes for observed codes.',
+  );
+  const disjoint = await searchResult({
+    ...expanded,
+    classification: 'Pathogenic',
+    criterion_not_met: 'PS3',
+  });
+  expect(disjoint).toMatchObject({ items: [], total: 0, empty_filters: [] });
+  expectError(
+    await runToolContract(search, { ...input, cursor }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+  classifications = classifications.replace('Example cardiac disorder', 'Renamed condition');
+  expect((await refreshMirror()).updated).toEqual(['classifications']);
+  expectError(
+    await runToolContract(search, { ...expanded, cursor }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+});
+
+it('lists observed criterion codes with exact directional counts and unchanged static vocabulary', async () => {
+  expectError(
+    await runToolContract(listReference, { topic: 'criterion_codes' }),
+    JsonRpcErrorCode.ServiceUnavailable,
+    'mirror_unavailable',
+    'Inspect the sources topic',
+  );
+  classifications = mirrorBody().replace('"PS3_Strong,PP1"', '"PS3_Very Strong,PP1,PP1"');
+  await seed();
+  const criteria = await runToolContract(listReference, { topic: 'criterion_codes' });
+  const expected = [
+    { code: 'BS1', label: 'BS1', met_count: 0, not_met_count: 1 },
+    { code: 'PP1', label: 'PP1', met_count: 1, not_met_count: 0 },
+    { code: 'PS3', label: 'PS3', met_count: 1, not_met_count: 0 },
+    { code: 'PS3_VERY STRONG', label: 'PS3_VERY STRONG', met_count: 1, not_met_count: 0 },
+  ];
+  expect(listReference.output.parse(criteria.structuredContent).entries).toEqual(expected);
+  expect(JSON.parse(onlyText(criteria))).toEqual(criteria.structuredContent);
+  for (const { code, met_count, not_met_count } of expected) {
+    expect((await searchResult({ criterion_met: code })).total).toBe(met_count);
+    expect((await searchResult({ criterion_not_met: code })).total).toBe(not_met_count);
+  }
+  const vocabulary = await runToolContract(listReference, { topic: 'acmg_criteria' });
+  expect(listReference.output.parse(vocabulary.structuredContent).entries).toContainEqual({
+    code: 'PS',
+    label: 'Pathogenic, strong',
+  });
+  expectError(
+    await runToolContract(search, { any_strength: true }),
+    JsonRpcErrorCode.ValidationError,
+    'invalid_filter',
+    'Check the accepted selector forms',
+  );
+});
+
 it('pages all exact HGVS matches by date and UUID, then excludes only explicit retractions', async () => {
   await seed();
   const input = { hgvs: exactHgvs, condition: 'mondo:0001234', limit: 1 };
@@ -439,9 +555,17 @@ it('rejects an ambiguous variant gene alias with candidates before trying live H
       'Retry with an HGNC ID',
     );
     expect(result.structuredContent).toMatchObject({
-      error: { data: { candidates: ['HGNC:12345', 'HGNC:23456'] } },
+      error: {
+        data: {
+          candidates: ['HGNC:12345', 'HGNC:23456'],
+          candidate_details: [
+            { hgnc_id: 'HGNC:12345', symbol: 'NEWGENE' },
+            { hgnc_id: 'HGNC:23456', symbol: 'OTHERGENE' },
+          ],
+        },
+      },
     });
-    expect(onlyText(result)).toContain('HGNC:12345, HGNC:23456');
+    expect(onlyText(result)).toContain('NEWGENE (HGNC:12345), OTHERGENE (HGNC:23456)');
   }
   const resolved = await searchResult({ gene: 'HGNC:12345', hgvs: exactHgvs });
   expect(resolved.total).toBe(3);
@@ -539,6 +663,20 @@ it('distinguishes a confirmed Registry miss from an unavailable resolution', asy
     'allele_resolution_unavailable',
     'ClinVar Variation ID',
   );
+});
+
+it('reports a confirmed Registry protein identity with nucleotide search guidance', async () => {
+  await seed();
+  useLiveClock();
+  live.mockResolvedValueOnce(
+    Response.json({ '@id': 'http://reg.genome.network/allele/PA254256', type: 'amino-acid' }),
+  );
+  const pending = runToolContract(search, { hgvs: 'NP_000305.3:p.Glu256Ter' });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expectError(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'nucleotide HGVS');
+  expect(onlyText(result)).toContain('CAid or ClinVar Variation ID');
+  expect(live).toHaveBeenCalledTimes(1);
 });
 
 it('reports a typed Registry 400 as an HGVS input error without retrying', async () => {

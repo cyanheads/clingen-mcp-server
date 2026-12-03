@@ -2,7 +2,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import type { ReadView, SqlDb } from '../store/contracts.js';
+import type { GeneIdentity, ReadView, SqlDb } from '../store/contracts.js';
 
 export const paginationInput = {
   limit: z
@@ -34,6 +34,24 @@ export const paginationOutput = {
 /** A bound filter fragment and its user-facing name. */
 export type Predicate = { name: string; sql: string; bindings: (string | number)[] };
 
+/** Convert an exact OBO-form MONDO identifier without changing literal search text. */
+export function normalizeMondoAlias(input: string | undefined): string | undefined {
+  return input?.replace(/^mondo_(\d{7})$/i, 'MONDO:$1');
+}
+
+/** Retain the ordered ID list while exposing the corresponding approved symbols. */
+export function geneChoices(choices: readonly GeneIdentity[]) {
+  return {
+    candidates: choices.map(({ id }) => id),
+    candidate_details: choices.map(({ id, symbol }) => ({ hgnc_id: id, symbol })),
+  };
+}
+
+/** Name the choices in hints a caller can use without another lookup. */
+export function geneChoicesText(choices: readonly GeneIdentity[]) {
+  return choices.map(({ id, symbol }) => `${symbol} (${id})`).join(', ');
+}
+
 /** Normalize gene selectors, keeping unknown symbols available to the source-symbol indexes. */
 export function geneSelectors(view: ReadView, inputs: string[]) {
   const genes = inputs.map((value) => {
@@ -51,7 +69,7 @@ export function geneSelectors(view: ReadView, inputs: string[]) {
     const match = resolved[index];
     if (match && 'candidates' in match) {
       notices.push(
-        `Ambiguous gene symbol ${gene}. Retry by HGNC ID: ${match.candidates.join(', ')}.`,
+        `Ambiguous gene symbol ${gene}. Retry by HGNC ID: ${geneChoicesText(match.candidates)}.`,
       );
     } else if (gene.startsWith('HGNC:')) ids.add(gene);
     else if (match) ids.add(match.id);

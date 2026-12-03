@@ -36,7 +36,10 @@ export interface Cohort {
   sources: readonly SourceId[];
 }
 
-export type GeneResolution = { id: string; symbol: string } | { candidates: string[] } | null;
+/** One HGNC record with its approved symbol. */
+export type GeneIdentity = { id: string; symbol: string };
+
+export type GeneResolution<Candidate = string> = GeneIdentity | { candidates: Candidate[] } | null;
 
 /** Metadata covering the active snapshot and the most recent check. */
 export interface SourceStatus {
@@ -57,6 +60,7 @@ export interface ReadView {
   db: SqlDb;
   generation(ids: readonly SourceId[]): string;
   ready(ids: readonly SourceId[]): boolean;
-  resolveGenes(inputs: readonly string[]): GeneResolution[];
+  refreshInProgress(): boolean;
+  resolveGenes(inputs: readonly string[]): GeneResolution<GeneIdentity>[];
   sources(ids?: readonly SourceId[]): SourceStatus[];
 }

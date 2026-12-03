@@ -1,6 +1,6 @@
 /** src/store/resolve-gene.ts — approved HGNC identity and namespace crosswalk. */
 
-import type { GeneResolution, SqlDb } from './contracts.js';
+import type { GeneIdentity, GeneResolution, SqlDb } from './contracts.js';
 
 type Namespace = 'id' | 'current' | 'alias' | 'entrez' | 'omim';
 
@@ -30,7 +30,7 @@ export function resolveGene(db: SqlDb, input: string): GeneResolution {
 }
 
 /** Resolve a batch in one query, keeping the input's order and duplicates. */
-export function resolveGenes(db: SqlDb, inputs: readonly string[]): GeneResolution[] {
+export function resolveGenes(db: SqlDb, inputs: readonly string[]): GeneResolution<GeneIdentity>[] {
   const keys = inputs.map(normalizedLookup);
   const rows = db
     .prepare(
@@ -54,12 +54,13 @@ export function resolveGenes(db: SqlDb, inputs: readonly string[]): GeneResoluti
       ORDER BY m.position, g.symbol, g.id`,
     )
     .all(JSON.stringify(keys)) as { position: number; id: string; symbol: string }[];
-  const results: GeneResolution[] = keys.map(() => null);
+  const results: GeneResolution<GeneIdentity>[] = keys.map(() => null);
   for (const { position, id, symbol } of rows) {
     const existing = results[position];
-    if (!existing) results[position] = { id, symbol };
-    else if ('id' in existing) results[position] = { candidates: [existing.id, id] };
-    else existing.candidates.push(id);
+    const identity = { id, symbol };
+    if (!existing) results[position] = identity;
+    else if ('id' in existing) results[position] = { candidates: [existing, identity] };
+    else existing.candidates.push(identity);
   }
   return results;
 }

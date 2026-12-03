@@ -1,11 +1,7 @@
 /** @fileoverview Search published ClinGen gene–disease validity assertions. */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  JsonRpcErrorCode,
-  serviceUnavailable,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   ftsTokens,
   metadataShape,
@@ -13,10 +9,11 @@ import {
   pageWindow,
   sourceMeta,
 } from '../../../shared/query.js';
-import { readView } from '../../../store/mirror-store.js';
+import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import {
   countCuration,
   geneSelectors,
+  normalizeMondoAlias,
   type Predicate,
   paginationInput,
   paginationOutput,
@@ -28,17 +25,24 @@ import {
 } from '../../../tracks/validity/validity.js';
 
 const name = 'clingen_get_gene_validity';
+const moiLabels = new Map(
+  Object.entries(validityMoi).map(([code, label]) => [label.toUpperCase(), code]),
+);
 const selectors = {
   genes: z
     .array(z.string())
     .min(1)
     .optional()
     .describe('HGNC symbols or IDs. A row may match any listed gene.'),
-  disease: optionalText.describe('MONDO ID or literal disease-name tokens.'),
+  disease: optionalText.describe(
+    'MONDO ID in MONDO: or MONDO_ form, or literal disease-name tokens.',
+  ),
   classification: optionalText.describe(
     'Classification: Definitive, Strong, Moderate, Limited, Disputed, Refuted, or No Known Disease Relationship.',
   ),
-  moi: optionalText.describe('Mode of inheritance code: AD, AR, XL, SD, MT, or UD.'),
+  moi: optionalText.describe(
+    'Mode of inheritance code or label from clingen_list_reference topic moi.',
+  ),
   gcep: optionalText.describe(
     'Exact Gene Curation Expert Panel name from clingen_list_reference with topic gceps. Case-insensitive.',
   ),
@@ -107,9 +111,12 @@ export const getGeneValidityTool = tool(name, {
     return readView((view) => {
       const genes = input.genes ? geneSelectors(view, input.genes) : undefined;
       const sources = genes ? (['validity', 'hgnc'] as const) : (['validity'] as const);
-      const disease = input.disease?.toLowerCase().replace(/^mondo:/, 'MONDO:');
+      const disease = normalizeMondoAlias(input.disease)
+        ?.toLowerCase()
+        .replace(/^mondo:/, 'MONDO:');
       const classification = input.classification?.toLowerCase();
-      const moi = input.moi?.toUpperCase();
+      const moiInput = input.moi?.toUpperCase();
+      const moi = moiInput && (moiLabels.get(moiInput) ?? moiInput);
       const gcep = input.gcep?.toLowerCase();
       const filters = { genes: genes?.genes, disease, classification, moi, gcep };
       const predicates: Predicate[] = [];
@@ -151,7 +158,7 @@ export const getGeneValidityTool = tool(name, {
       }
       if (moi) {
         if (!Object.hasOwn(validityMoi, moi))
-          throw validationError('Choose a ClinGen mode-of-inheritance code.', {
+          throw validationError('Choose a ClinGen mode-of-inheritance code or label.', {
             reason: 'invalid_filter',
           });
         predicates.push({ name: 'moi', sql: 'moi_key = ?', bindings: [moi.toLowerCase()] });
@@ -160,9 +167,7 @@ export const getGeneValidityTool = tool(name, {
       if (!predicates.length)
         throw validationError('Supply at least one validity filter.', { reason: 'invalid_filter' });
       if (!view.ready(['validity']))
-        throw serviceUnavailable('No ClinGen gene validity snapshot is published.', {
-          reason: 'mirror_unavailable',
-        });
+        throw mirrorUnavailable(view, 'No ClinGen gene validity snapshot is published.');
       const page = pageWindow(input, {
         defaultLimit: 25,
         maxLimit: 500,

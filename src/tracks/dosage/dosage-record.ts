@@ -87,6 +87,44 @@ export const dosageRow = z
   .describe('One curated gene or region with all contributing evidence.');
 export type DosageRecord = z.infer<typeof dosageRow>;
 
+const codePair = {
+  hi_code: z.string().nullable().describe('Published haploinsufficiency code, if assigned.'),
+  ts_code: z.string().nullable().describe('Published triplosensitivity code, if assigned.'),
+};
+
+/** Region evidence linked by geometry to a gene location on the same assembly. */
+export const containingRegion = z
+  .object({
+    isca_id: z.string().describe('ClinGen region identifier.'),
+    region_name: z.string().describe('Published ClinGen region name.'),
+    ...codePair,
+    report_url: z.string().describe('ClinGen dosage report for the region.'),
+  })
+  .describe('One curated region that fully contains a mapped gene location.');
+
+/** Distinguish a confirmed empty containment result from unavailable coordinate feeds. */
+export const containingRegions = z
+  .array(containingRegion)
+  .nullable()
+  .describe(
+    'Curated regions that fully contain a gene location, or null when either assembly coordinate feed is unavailable. Scores describe the regions.',
+  );
+
+const unmappedScore = z
+  .object({
+    source: dosageAssertion.shape.source,
+    ...codePair,
+  })
+  .describe('One qualifying published score pair and its source.');
+
+/** An assembly-wide curation with qualifying evidence and no indexed coordinates. */
+export const unmappedCuration = dosageRow
+  .pick({ kind: true, gene: true, hgnc_id: true, isca_id: true, region_name: true })
+  .extend({
+    assertions: z.array(unmappedScore).describe('Source score pairs with HI or TS code 2 or 3.'),
+  })
+  .describe('One curated entity lacking indexed locations on the selected assembly.');
+
 /** Normalize one optional chr prefix and accept canonical human chromosomes. */
 export function dosageChromosome(value: string): string | null {
   const chromosome = value.trim().replace(/^chr/i, '').toUpperCase();
