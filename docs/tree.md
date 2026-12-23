@@ -1,6 +1,6 @@
 # clingen-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 22:41:35
+Generated on: 2026-12-23 19:53:15
 
 ```text
 clingen-mcp-server/
@@ -182,8 +182,10 @@ clingen-mcp-server/
 │   │   │   ├── classifications.ts
 │   │   │   ├── hgvs.ts
 │   │   │   ├── live-evidence.ts
+│   │   │   ├── live-request.ts
 │   │   │   ├── sepio.ts
-│   │   │   └── variant-queries.ts
+│   │   │   ├── variant-queries.ts
+│   │   │   └── version-history.ts
 │   │   ├── curation-query.ts
 │   │   └── curation-table.ts
 │   ├── index.ts
@@ -203,7 +205,8 @@ clingen-mcp-server/
 │   │   ├── refresh-worker.test.ts
 │   │   └── sqlite-runtime.test.ts
 │   └── variants/
-│       └── variant-contract.test.ts
+│       ├── variant-contract.test.ts
+│       └── version-history.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
@@ -226,6 +229,7 @@ clingen-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
