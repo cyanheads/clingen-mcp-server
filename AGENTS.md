@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/clingen-mcp-server
 **Version:** 0.3.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,7 +13,7 @@
 
 ## Server overview
 
-Seven read-only tools cover ClinGen gene–disease validity, dosage sensitivity, Adult and Pediatric actionability, and Evidence Repository variant classifications. Bulk reads come from a local SQLite mirror of 13 ClinGen and HGNC bulk feeds; only `clingen_get_variant_classifications` (criterion evidence) and `clingen_search_variant_classifications` (HGVS resolution through the Allele Registry) call upstream live. See [docs/design.md](docs/design.md) for source and response contracts and [README.md](README.md) for installation.
+Seven read-only tools cover ClinGen gene–disease validity, dosage sensitivity, Adult and Pediatric actionability, and Evidence Repository variant classifications. Bulk reads come from a local SQLite mirror of 13 ClinGen and HGNC bulk feeds; only `clingen_get_variant_classifications` (criterion evidence and version history) and `clingen_search_variant_classifications` (HGVS resolution through the Allele Registry) call upstream live. See [docs/design.md](docs/design.md) for source and response contracts and [README.md](README.md) for installation.
 
 ---
 
@@ -242,7 +242,7 @@ src/
     validity/                           # Gene–disease validity parsing, materialization, queries
     dosage/                             # Dosage sensitivity: gene and region lists, web export, score vocabularies
     actionability/                      # Adult and Pediatric curations and the consensus join
-    variants/                           # Evidence Repository classifications, HGVS checks, live SEPIO and Allele Registry clients
+    variants/                           # Evidence Repository classifications, HGVS checks, live SEPIO, version history and Allele Registry clients
   store/
     mirror-store.ts                     # Schema, refresh lease, publication, read views, verification
     download-source.ts                  # Fixed source URLs and bulk download validation

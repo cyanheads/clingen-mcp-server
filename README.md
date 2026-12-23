@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clingen-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/clingen-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/clingen-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clingen-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/clingen-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/clingen-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-ClinGen expert-panel curations across four tracks: gene–disease validity, dosage sensitivity, Adult and Pediatric clinical actionability, and variant pathogenicity. Inventory a gene across every track, search each one, intersect a copy-number interval with curated genes and regions, and read the criterion-level evidence behind a variant classification. Searches run against a local SQLite mirror of 13 ClinGen and HGNC bulk feeds that the server builds on first start; variant criterion evidence is read live from the ClinGen Evidence Repository. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above.
+ClinGen expert-panel curations across four tracks: gene–disease validity, dosage sensitivity, Adult and Pediatric clinical actionability, and variant pathogenicity. Inventory a gene across every track, search each one, intersect a copy-number interval with curated genes and regions, and read the criterion-level evidence behind a variant classification. Searches run against a local SQLite mirror of 13 ClinGen and HGNC bulk feeds that the server builds on first start; variant criterion evidence and version history are read live from the ClinGen Evidence Repository. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above.
 
 ClinGen information is not intended for direct diagnostic use or medical decision-making without review by a genetics professional.
 
@@ -44,7 +44,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 | `clingen_get_dosage_sensitivity` | Read haploinsufficiency and triplosensitivity scores by gene, or intersect a copy-number interval with curated genes and regions |
 | `clingen_get_actionability` | Read Adult and Pediatric actionability curations with consensus assertions and outcome and intervention scores |
 | `clingen_search_variant_classifications` | Search Evidence Repository variant classifications by gene, allele, condition, classification, criterion, or expert panel |
-| `clingen_get_variant_classifications` | Fetch live criterion assessments and curator comments for classification UUIDs |
+| `clingen_get_variant_classifications` | Fetch live criterion assessments, curator comments, and version history for classification UUIDs |
 | `clingen_list_reference` | Decode curation codes, list expert panels with counts, and report mirror source freshness |
 
 ## Capability reference
@@ -52,7 +52,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 ### `clingen_lookup_genes` <sub>tool</sub>
 
 - `genes` takes HGNC symbols or IDs; the first 50 are processed and the rest returned in `deferred`. IDs, approved symbols, and unambiguous previous symbols and aliases resolve to one HGNC gene; anything else comes back `found: false` with `reason` `unknown_gene` or `ambiguous_symbol` and the candidate HGNC IDs. Ambiguous matches include the approved symbol for each ID in `candidate_details`
-- Each resolved gene carries its validity assertions, GRCh38 dosage findings and containing regions, actionability pairs with subject-specific disease names (retracted ones flagged), and Evidence Repository classification counts by classification and panel. Every track reports `status`: `curated`, `not_curated`, or `unavailable` (nothing found and the track's feeds not loaded)
+- Each resolved gene carries its validity assertions, GRCh38 dosage findings and containing regions, actionability pairs with subject-specific disease names (retracted ones flagged), and Evidence Repository classification counts by classification and panel. Assertions, regions, and pairs carry their published classification, evaluation, or release date. Every track reports `status`: `curated`, `not_curated`, or `unavailable` (nothing found and the track's feeds not loaded)
 
 ---
 
@@ -69,9 +69,9 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 
 - `mode: "gene"` takes `genes`, with `assembly` defaulting to GRCh38. `mode: "interval"` takes `assembly` (`GRCh37` or `GRCh38`), `chromosome`, and 1-based inclusive `start` and `end`, and returns curated genes and regions with overlapping ClinGen coordinates. Up to 500 per page (default 25)
 - `hi_code` and `ts_code` filter the same source assertion. Accepted codes are `0`–`3`, `30` (autosomal recessive), `40` (dosage sensitivity unlikely), and `-1` (also accepts `Not yet evaluated`). Unknown codes return `invalid_filter`
-- Gene-mode `containing_regions` lists separately curated regions that fully contain a gene location on the selected assembly. Each region has its own scores and report URL. Both gene mode and the inventory return `null` if a coordinate feed or the gene’s location is missing. An empty list means a mapped gene had no containing region. Use interval mode if you know the coordinates.
-- Interval rows report overlap in bases and whether the query contains the complete location. `unmapped_curations` lists available curations across the assembly with missing coordinates and an HI or TS grade of `2` or `3`. Use it to check omissions when interpreting a partial result.
-- Rows carry `hi` and `ts` evidence, selected-assembly `locations`, and per-source `assertions`. Interval coverage is partial when a required feed is unavailable or any curated entity lacks coordinates on that assembly. An interval with no mapped overlap leaves the dosage effect unknown. When score filters remove all mapped overlaps, the notice identifies the filter mismatch
+- Gene-mode `containing_regions` lists separately curated regions that fully contain a gene location on the selected assembly. Each region has its own scores, evaluation date, and report URL. Both gene mode and the inventory return `null` if a coordinate feed or the gene’s location is missing. An empty list means a mapped gene had no containing region. Use interval mode if you know the coordinates.
+- Interval rows report overlap in bases and whether the query contains the complete location. `unmapped_curations` lists available curations across the assembly with missing coordinates and an HI or TS grade of `2` or `3`, each score pair with its evaluation date. Use it to check omissions when interpreting a partial result.
+- Rows carry `hi` and `ts` evidence, selected-assembly `locations`, and per-source `assertions`. Interval coverage is partial when a required feed is unavailable or any curated entity lacks coordinates on that assembly. An interval with no mapped overlap leaves the dosage effect unknown. When score filters remove all mapped overlaps, the notice identifies the filter mismatch. A notice also quotes any published disease ID that is not a valid MONDO ID, and `mondo_id` is null for that evidence
 
 ---
 
@@ -88,7 +88,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 - `clinvar_variation_id` accepts digits or an unversioned nine-digit VCV accession such as `VCV000142423`. For `classification`, `LP`, `VUS`, and `LB` are case-insensitive aliases for Likely Pathogenic, Uncertain Significance, and Likely Benign
 - `hgvs` checks the exact expression in the mirror first. On a miss, the tool sends the standalone accession-qualified expression to the ClinGen Allele Registry. A nucleotide allele resolves to a CAid, a valid unregistered allele returns `unresolved`, and a recognized HGVS rejection returns `invalid_filter` with the upstream reason. For a protein allele, the tool searches the ClinVar Variation IDs linked by the Registry. The returned classifications describe the linked nucleotide variants. A confirmed protein allele without usable links returns `invalid_filter` with nucleotide search guidance. Registry failures return `allele_resolution_unavailable`
 - `criterion_met` and `criterion_not_met` match exact codes by default. Set `any_strength: true` with a bare code such as `PS3` to include its observed strengths. Suffixed codes remain exact. The `criterion_codes` reference lists accepted spellings and counts for both directions.
-- `fields` adds `hgvs`, `interpretation_summary`, or `pmids` to each row. Rows carry the `uuid` that `clingen_get_variant_classifications` takes; an empty search lists the filters that matched nothing in `empty_filters`
+- `fields` adds `hgvs`, `interpretation_summary`, or `pmids` to each row. Rows carry the `uuid` that `clingen_get_variant_classifications` takes; an empty search lists the filters that matched nothing in `empty_filters`. A notice quotes any published disease ID that is not a valid MONDO ID, and `mondo_id` is null for that row
 
 ---
 
@@ -96,7 +96,8 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 
 - Pass `uuids` from `clingen_search_variant_classifications`. The first 10 entries are processed in input order, and the rest are returned in `deferred`. Malformed UUIDs return per-item `status: "invalid"` and `reason: "invalid_uuid"`, while valid entries proceed to the Evidence Repository
 - A found item carries the classification `header` and its `assessments`: criterion, applied strength, `Met` or `Not Met`, contribution dates, and curator comments
-- When a live read fails, an available mirrored header stays with `criteria_source: "unavailable"` and a per-item reason. With no mirrored header, a live 404 returns `found: false`. A timeout, unavailable response, or invalid payload returns `status: "unavailable"` with a reason and guidance
+- A found item also carries its Evidence Repository `version`, the listed `versions`, the `previous_classification` before the current major version, and a `history_url`. `previous_classification` is `found`, `none`, or `unknown` with a reason. `version_classification` is the classification listed with `version`, which can be newer than the mirrored `header`. A failed history read leaves the header and criteria unchanged
+- When a live read fails, an available mirrored header stays with `criteria_source: "unavailable"` and a per-item reason. With no mirrored header, a live 404 returns `found: false`. A timeout, full request queue, unavailable response, or invalid payload returns `status: "unavailable"` with a reason and guidance
 
 ---
 
@@ -114,7 +115,7 @@ ClinGen-specific:
 - Local SQLite mirror of 13 feeds: the ClinGen gene validity and dosage downloads, GRCh37 and GRCh38 gene and region dosage lists, MONDO titles, Adult and Pediatric actionability summaries and consensus assertions, Evidence Repository classifications, and the HGNC complete set
 - Startup builds an empty mirror in the background. Stdio also checks the mirror's age on startup, and HTTP refreshes every 24 hours while running. A failed refresh keeps the last good snapshot
 - Every tool that takes a gene resolves it through HGNC: IDs, approved symbols, and unambiguous previous symbols and aliases
-- Live requests go only to the Evidence Repository, for criterion evidence, and to the Allele Registry, for an HGVS expression the mirror lacks
+- Live requests go only to the Evidence Repository, for criterion evidence and version history, and to the Allele Registry, for an HGVS expression the mirror lacks
 - ClinGen curations and HGNC data are CC0 1.0; see the [ClinGen terms of use](https://clinicalgenome.org/docs/terms-of-use/) and the [HGNC license](https://www.genenames.org/about/license/)
 
 Agent-friendly output:
