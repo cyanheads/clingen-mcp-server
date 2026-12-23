@@ -21,7 +21,12 @@ export const variantHeaderSchema = z
     gene: z.string().nullable().describe('Gene symbol as published, if supplied.'),
     hgnc_id: z.string().nullable().describe('Resolved HGNC gene ID, if known.'),
     condition: z.string().nullable().describe('Published disease name, if supplied.'),
-    mondo_id: z.string().nullable().describe('MONDO disease identifier, if supplied.'),
+    mondo_id: z
+      .string()
+      .nullable()
+      .describe(
+        'MONDO disease identifier. Null when the source lists none or lists a value that is not a valid MONDO ID.',
+      ),
     moi: z.string().nullable().describe('Published mode of inheritance, if supplied.'),
     classification: z
       .string()
@@ -67,7 +72,12 @@ export const variantHeaderSchema = z
   })
   .describe('One ClinGen Evidence Repository variant classification.');
 export type VariantHeader = z.infer<typeof variantHeaderSchema>;
-type Classification = VariantHeader & {
+
+/** Header as stored, with the disease ID that the source lists in place of a MONDO ID. */
+export const variantRecord = variantHeaderSchema.extend({
+  disease_id_anomaly: z.string().optional(),
+});
+type Classification = z.infer<typeof variantRecord> & {
   gene: string;
   classification: string;
   vcep: string;
@@ -120,7 +130,8 @@ function* classifications(text: string): Generator<Classification> {
     const retracted = value('Retracted');
     const caid = value('Allele Registry Id');
     const clinvar = value('ClinVar Variation Id');
-    const mondo = value('Mondo Id');
+    const diseaseId = value('Mondo Id');
+    const mondo = diseaseId && /^MONDO:\d{7}$/.test(diseaseId) ? diseaseId : null;
     const gene = value('HGNC Gene Symbol');
     const condition = value('Disease');
     const classification = value('Assertion');
@@ -142,7 +153,6 @@ function* classifications(text: string): Generator<Classification> {
       (retracted !== null && retracted !== 'true' && retracted !== 'false') ||
       (caid && !/^CA\d+$/.test(caid)) ||
       (clinvar && !/^\d+$/.test(clinvar)) ||
-      (mondo && !/^MONDO:\d{7}$/.test(mondo)) ||
       pmids.some((pmid) => !/^\d+$/.test(pmid)) ||
       [published, approval].some((date) => date !== null && !z.iso.date().safeParse(date).success)
     ) {
@@ -173,6 +183,7 @@ function* classifications(text: string): Generator<Classification> {
       published_date: published,
       retracted: retracted === null ? null : retracted === 'true',
       report_url: report,
+      ...(diseaseId && !mondo && { disease_id_anomaly: diseaseId }),
     };
   }
   if (uuids.size === 0) throw new Error('Evidence Repository TSV is empty.');

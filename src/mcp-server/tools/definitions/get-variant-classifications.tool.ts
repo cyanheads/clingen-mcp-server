@@ -11,13 +11,14 @@ import {
 import { criteria, criteriaFailure } from '../../../tracks/variants/live-evidence.js';
 import { assessmentSchema } from '../../../tracks/variants/sepio.js';
 import { headers } from '../../../tracks/variants/variant-queries.js';
+import { versionHistories, versionHistoryShape } from '../../../tracks/variants/version-history.js';
 
 const ids = {
   input: z.string().describe('Classification UUID as supplied.'),
   uuid: z.string().describe('Normalized Evidence Repository classification UUID.'),
 };
 const failure = criteriaFailure.describe(
-  'Live evidence outcome. not_found_upstream means the repository returned no record. upstream_timeout and upstream_unavailable identify request failures. invalid_response means the reply failed evidence and identity checks.',
+  'Live evidence outcome. not_found_upstream means the repository returned no record. upstream_timeout and upstream_unavailable identify request failures. queue_full means this request was not sent, because the queue for live requests was full or moved too slowly. invalid_response means the reply failed evidence and identity checks.',
 );
 const guidance = z.string().describe('Next step to confirm the UUID or obtain evidence.');
 const uuidGuidance = 'Find valid UUIDs with clingen_search_variant_classifications and retry.';
@@ -34,6 +35,7 @@ const detailItem = z
         header_source: z
           .enum(['mirror', 'live'])
           .describe('Whether the classification header came from the snapshot or the live record.'),
+        ...versionHistoryShape,
         assessments: z
           .array(assessmentSchema)
           .describe('Published criterion assessments in evidence order.'),
@@ -50,6 +52,7 @@ const detailItem = z
         header_source: z
           .literal('mirror')
           .describe('Classification header from the current snapshot.'),
+        ...versionHistoryShape,
         reason: failure,
         guidance,
       })
@@ -69,7 +72,9 @@ const detailItem = z
         ...ids,
         status: z
           .literal('unavailable')
-          .describe('Classification presence could not be confirmed.'),
+          .describe(
+            'No snapshot header or live evidence could be read. The classification can still exist.',
+          ),
         reason: failure,
         guidance,
       })
@@ -90,7 +95,7 @@ const detailItem = z
 /** Get live criterion assessments for up to ten requested classification UUIDs. */
 export const getVariantClassifications = tool('clingen_get_variant_classifications', {
   description:
-    'Get live criterion assessments, contribution dates and evidence comments for Evidence Repository UUIDs from clingen_search_variant_classifications. Returns available headers and per-item reasons for invalid UUIDs or unavailable evidence.',
+    'Get live criterion assessments, contribution dates, evidence comments, the current version and the previous classification for Evidence Repository UUIDs from clingen_search_variant_classifications. Returns available headers and per-item reasons for invalid UUIDs or unavailable evidence.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.strictObject({
     uuids: z
@@ -137,18 +142,20 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
       headers: headers(view, unique),
       ...sourceMeta(view, classificationsSources),
     }));
-    const live = new Map(
-      await Promise.all(
-        unique.map(async (uuid) => [uuid, await criteria(uuid, ctx.signal)] as const),
-      ),
-    );
+    const [evidence, histories] = await Promise.all([
+      Promise.all(unique.map(async (uuid) => [uuid, await criteria(uuid, ctx.signal)] as const)),
+      versionHistories(unique, ctx.signal),
+    ]);
+    const live = new Map(evidence);
     const items = requested.map(({ input, uuid }): z.infer<typeof detailItem> => {
       if (uuid === undefined) {
         return { input, status: 'invalid', reason: 'invalid_uuid', guidance: uuidGuidance };
       }
       const header = mirror.get(uuid);
       const result = live.get(uuid);
-      if (!result) throw internalError('No result for a requested classification UUID.');
+      const history = histories.get(uuid);
+      if (!result || !history)
+        throw internalError('No result for a requested classification UUID.');
       if (result.kind === 'live') {
         return {
           input,
@@ -157,6 +164,7 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
           criteria_source: 'live',
           header_source: header ? 'mirror' : 'live',
           header: header ?? result.header,
+          ...history,
           assessments: result.assessments,
         };
       }
@@ -168,6 +176,7 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
           criteria_source: 'unavailable',
           header_source: 'mirror',
           header,
+          ...history,
           reason: result.reason,
           guidance:
             result.reason === 'not_found_upstream'

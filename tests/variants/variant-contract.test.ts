@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { getVariantClassifications } from '@/mcp-server/tools/definitions/get-variant-classifications.tool.js';
 import { listReference } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchVariantClassifications } from '@/mcp-server/tools/definitions/search-variant-classifications.tool.js';
@@ -127,6 +128,8 @@ let classifications: string;
 let classificationHeaders: Record<string, string> | undefined;
 let liveTime = Date.now();
 const live = vi.fn<typeof fetch>();
+/** Version history requests, kept apart so `live` counts only criteria and Registry traffic. */
+const history = vi.fn<typeof fetch>();
 const download: typeof fetch = async (input) => {
   switch (String(input)) {
     case 'https://erepo.clinicalgenome.org/evrepo/api/summary/classifications/download?type=csv':
@@ -151,7 +154,12 @@ beforeEach(async () => {
   live.mockReset().mockImplementation(async (input) => {
     throw new Error(`Unexpected live request ${input}`);
   });
-  vi.stubGlobal('fetch', live);
+  history.mockReset().mockImplementation(async () => new Response(null, { status: 404 }));
+  vi.stubGlobal('fetch', ((input, init) =>
+    (String(input).includes('/evrepo/api/summary/') ? history : live)(
+      input,
+      init,
+    )) satisfies typeof fetch);
 });
 
 afterEach(async () => {
@@ -256,6 +264,36 @@ it('projects selected TSV fields while preserving complete headers and HGNC evid
   expect(sparse.items[0]).not.toHaveProperty('interpretation_summary');
   expect(sparse.items[0]).not.toHaveProperty('pmids');
   expect(live).not.toHaveBeenCalled();
+});
+
+it.each(['OMIM:1', 'mondo:0001234', 'MONDO:000123', ' '])(
+  'loads a feed with the disease ID "%s" and reports the published value',
+  async (diseaseId) => {
+    classifications = mirrorBody().replace('"MONDO:0001234"', JSON.stringify(diseaseId));
+    await seed();
+    const result = await searchResult({ gene: 'NEWGENE' });
+    expect(result).toMatchObject({
+      total: 3,
+      items: [
+        { uuid: first, condition: 'Example cardiac disorder', mondo_id: null },
+        { uuid: second, mondo_id: 'MONDO:0001234' },
+        { uuid: third, mondo_id: 'MONDO:0001234' },
+      ],
+      notices: [
+        `classifications lists "${diseaseId}" as the disease ID for ${first}. It is not a valid MONDO ID, so mondo_id is null for that classification.`,
+      ],
+    });
+    expect((await searchResult({ gene: 'NEWGENE', limit: 1 })).notices).toHaveLength(1);
+    const unaffected = await searchResult({ condition: 'MONDO:0001234' });
+    expect(unaffected).toMatchObject({ total: 2, notices: [] });
+  },
+);
+
+it('rejects a feed with a disease ID in another identifier column', async () => {
+  await seed();
+  classifications = mirrorBody().replace('"CA123"', '"MONDO:0001234"');
+  expect(await refreshMirror()).toMatchObject({ status: 'partial', updated: [] });
+  expect(await searchResult({ caid: 'CA123' })).toMatchObject({ total: 3 });
 });
 
 it('matches criterion codes exactly and reports standalone misses', async () => {
@@ -1385,4 +1423,185 @@ it('keeps mirrored data through live failures and distinguishes a 404 from unava
       guidance: expect.stringContaining('clingen_search_variant_classifications'),
     },
   ]);
+});
+
+const historyUrl = (uuid: string) =>
+  `https://erepo.clinicalgenome.org/evrepo/ui/summary/classification/${uuid}/version`;
+
+it('adds version history to every found item, with and without live criteria', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async (input) =>
+    String(input).endsWith(`/${fourth}`)
+      ? Response.json(document(fourth))
+      : new Response(null, { status: 404 }),
+  );
+  history.mockImplementation(async (input) =>
+    String(input).includes('/doc/sepio/')
+      ? Response.json({
+          data: {
+            uuid: first,
+            metadata: { version: '1.0.0' },
+            statementOutcome: { label: 'Uncertain Significance' },
+          },
+        })
+      : Response.json({
+          data: [
+            {
+              uuid: first,
+              docVersion: '2.0.0',
+              classification: 'Benign',
+              versionsList: ['2.0.0', '1.0.0'],
+            },
+            {
+              uuid: fourth,
+              docVersion: '1.0.0',
+              classification: 'Likely Pathogenic',
+              versionsList: ['1.0.0'],
+            },
+          ],
+        }),
+  );
+  const pending = runToolContract(detail, { uuids: [first, first, fourth, second, fifth, 'bad'] });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.isError).not.toBe(true);
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  const { items } = detail.output.parse(result.structuredContent);
+  const revised = {
+    found: true,
+    criteria_source: 'unavailable',
+    header: { classification: 'Pathogenic' },
+    version: '2.0.0',
+    version_classification: 'Benign',
+    versions: ['2.0.0', '1.0.0'],
+    previous_classification: {
+      status: 'found',
+      version: '1.0.0',
+      classification: 'Uncertain Significance',
+    },
+    history_url: historyUrl(first),
+  };
+  expect(items.slice(0, 4)).toMatchObject([
+    revised,
+    revised,
+    {
+      criteria_source: 'live',
+      version: '1.0.0',
+      previous_classification: { status: 'none' },
+      history_url: historyUrl(fourth),
+    },
+    {
+      criteria_source: 'unavailable',
+      version: null,
+      version_classification: null,
+      versions: null,
+      previous_classification: { status: 'unknown', reason: 'not_listed' },
+      history_url: historyUrl(second),
+    },
+  ]);
+  for (const item of items.slice(4)) expect(item).not.toHaveProperty('history_url');
+  expect(history).toHaveBeenCalledTimes(2);
+});
+
+it('returns the same headers and criteria when every history request fails', async () => {
+  await seed();
+  const criteriaOnly = async (respond: typeof fetch) => {
+    useLiveClock();
+    live.mockImplementation(async (input) =>
+      Response.json(document(z.string().parse(String(input).split('/').at(-1)))),
+    );
+    history.mockImplementation(respond);
+    const pending = runToolContract(detail, { uuids: [first, second, fourth] });
+    await vi.runAllTimersAsync();
+    const { items } = detail.output.parse((await pending).structuredContent);
+    return items.map((item) => {
+      if (!('history_url' in item)) throw new Error('Expected a found item');
+      const {
+        version: _version,
+        version_classification: _classification,
+        versions: _versions,
+        previous_classification,
+        history_url: _url,
+        ...rest
+      } = item;
+      expect(previous_classification.status).toBe('unknown');
+      return rest;
+    });
+  };
+  const unlisted = await criteriaOnly(async () => new Response(null, { status: 404 }));
+  expect(unlisted).toHaveLength(3);
+  for (const status of [429, 500, 403])
+    expect(await criteriaOnly(async () => new Response(null, { status }))).toEqual(unlisted);
+});
+
+it('names a full local queue instead of an unavailable repository', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async (input) =>
+    Response.json(document(z.string().parse(String(input).split('/').at(-1)))),
+  );
+  const calls = Array.from({ length: 5 }, (_call, call) =>
+    runToolContract(detail, {
+      uuids: Array.from(
+        { length: 10 },
+        (_item, item) => `12345678-abcd-4000-8002-0000000000${call}${item}`,
+      ),
+    }),
+  );
+  await vi.runAllTimersAsync();
+  const items = (await Promise.all(calls)).flatMap(
+    (result) => detail.output.parse(result.structuredContent).items,
+  );
+  const shed = items.filter((item) => 'reason' in item);
+  expect(items).toHaveLength(50);
+  expect(shed.length).toBeGreaterThan(0);
+  for (const item of shed)
+    expect(item).toMatchObject({
+      status: 'unavailable',
+      reason: 'queue_full',
+      guidance: expect.stringContaining('Retry the UUID'),
+    });
+  expect(live).toHaveBeenCalledTimes(50 - shed.length);
+});
+
+it('reports the upstream failure of a sent request whose retry finds the queue full', async () => {
+  await seed();
+  useLiveClock();
+  const requested = (input: Parameters<typeof fetch>[0]) => String(input).split('/').at(-1);
+  live.mockImplementation(async (input) => {
+    if (requested(input) === first) return new Response(null, { status: 503 });
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    return Response.json(document(z.string().parse(requested(input))));
+  });
+  const callOfTen = (call: number) =>
+    runToolContract(detail, {
+      uuids: Array.from(
+        { length: 10 },
+        (_item, item) => `12345678-abcd-4000-8003-0000000000${call}${item}`,
+      ),
+    });
+  const failed = runToolContract(detail, { uuids: [first] });
+  const others = [1, 2, 3, 4, 5].map(callOfTen);
+  // The first retry waits at least 375 ms. By then two requests are in flight and this call refills the queue.
+  await vi.advanceTimersByTimeAsync(350);
+  others.push(callOfTen(6));
+  await vi.runAllTimersAsync();
+  const result = await failed;
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(detail.output.parse(result.structuredContent).items).toMatchObject([
+    {
+      uuid: first,
+      found: true,
+      criteria_source: 'unavailable',
+      header: { classification: 'Pathogenic' },
+      reason: 'upstream_unavailable',
+      guidance: 'Retry this UUID to retrieve live criterion evidence.',
+    },
+  ]);
+  expect(live.mock.calls.filter(([input]) => requested(input) === first)).toHaveLength(1);
+  const shed = (await Promise.all(others))
+    .flatMap((other) => detail.output.parse(other.structuredContent).items)
+    .filter((item) => 'reason' in item && item.reason === 'queue_full');
+  expect(shed.length).toBeGreaterThan(0);
 });

@@ -148,7 +148,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     notices: z
       .array(z.string())
       .describe(
-        'Criterion expansions, protein link interpretation, clamping or empty-search guidance.',
+        'Criterion expansions, protein link interpretation, invalid published disease IDs, clamping or empty-search guidance.',
       ),
     coverage: z
       .object({
@@ -163,7 +163,9 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     follow_up: z
       .string()
       .optional()
-      .describe('How to retrieve criterion evidence when classifications matched.'),
+      .describe(
+        'How to retrieve criterion evidence and version history when classifications matched.',
+      ),
     ...metadataShape,
   }),
   errors: [

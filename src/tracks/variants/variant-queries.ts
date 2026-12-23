@@ -15,6 +15,7 @@ import {
   uuidPattern,
   type VariantHeader,
   variantHeaderSchema,
+  variantRecord,
 } from './classifications.js';
 
 export const variantFields = z
@@ -74,8 +75,8 @@ export const resolutionSchema = z
   .describe('Lookup outcome when the search included an HGVS expression.');
 export type HgvsResolution = z.infer<typeof resolutionSchema>;
 
-function decode(record: unknown): VariantHeader {
-  return variantHeaderSchema.parse(JSON.parse(z.string().parse(record)));
+function decode<T>(schema: z.ZodType<T>, record: unknown): T {
+  return schema.parse(JSON.parse(z.string().parse(record)));
 }
 
 /** Find all requested mirrored headers in one indexed query. */
@@ -87,7 +88,7 @@ export function headers(view: ReadView, uuids: readonly string[]): Map<string, V
       )
       .all(...uuids)
       .map((row) => {
-        const header = decode(row.record);
+        const header = decode(variantHeaderSchema, row.record);
         return [header.uuid, header];
       }),
   );
@@ -367,7 +368,14 @@ export function variants(
   const hasMore = rows.length > window.limit;
   const last = hasMore ? rows[window.limit - 1] : undefined;
   const items = rows.slice(0, window.limit).map(({ record }) => {
-    const { hgvs, interpretation_summary, pmids, ...header } = decode(record);
+    const { hgvs, interpretation_summary, pmids, disease_id_anomaly, ...header } = decode(
+      variantRecord,
+      record,
+    );
+    if (disease_id_anomaly !== undefined)
+      notices.push(
+        `classifications lists ${JSON.stringify(disease_id_anomaly)} as the disease ID for ${header.uuid}. It is not a valid MONDO ID, so mondo_id is null for that classification.`,
+      );
     return {
       ...header,
       ...(filters.fields.includes('hgvs') && { hgvs }),
@@ -413,7 +421,7 @@ export function variants(
     coverage: { gene_count: geneCount, complete: view.ready(classificationsSources) },
     ...(count > 0 && {
       follow_up:
-        'Call clingen_get_variant_classifications with a returned UUID to read its live evidence.',
+        'Call clingen_get_variant_classifications with a returned UUID to read its live evidence and version history.',
     }),
     ...sourceMeta(view, classificationsSources),
   };
