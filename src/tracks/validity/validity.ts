@@ -42,6 +42,20 @@ export const validityRow = z
   })
   .describe('One unique ClinGen gene–disease validity assertion.');
 
+/** Validity assertion as the cross-track gene inventory lists it. */
+export const validityFact = validityRow
+  .pick({
+    assertion_id: true,
+    hgnc_id: true,
+    disease: true,
+    mondo_id: true,
+    moi: true,
+    classification: true,
+    classification_date: true,
+  })
+  .describe('A distinct validity assertion for this gene.');
+export type ValidityFact = z.infer<typeof validityFact>;
+
 const headers = [
   'GENE SYMBOL',
   'GENE ID (HGNC)',
@@ -54,6 +68,11 @@ const headers = [
   'CLASSIFICATION DATE',
   'GCEP',
 ] as const;
+
+/** Read a published date in UTC. JavaScript takes a time without a zone as local time. */
+function utcTimestamp(date: string): number {
+  return Date.parse(/T[\d:.]+$/.test(date) ? `${date}Z` : date);
+}
 
 /** Materialize a complete validity snapshot and scope the FTS index to disease names. */
 export const validityCohort: Cohort = {
@@ -97,7 +116,7 @@ export const validityCohort: Cohort = {
         /^https:\/\/search\.clinicalgenome\.org\/kb\/gene-validity\/((?:CGGV|CGGCIEX):assertion_[\w.-]+)$/.exec(
           reportUrl,
         )?.[1];
-      const timestamp = date ? Date.parse(date) : undefined;
+      const timestamp = date ? utcTimestamp(date) : undefined;
       if (
         !assertionId ||
         !gene ||
@@ -135,26 +154,15 @@ export const validityCohort: Cohort = {
   },
 };
 
-const inventoryRow = validityRow.pick({
-  assertion_id: true,
-  hgnc_id: true,
-  disease: true,
-  mondo_id: true,
-  moi: true,
-  classification: true,
-});
-
-export type ValidityFact = z.infer<typeof inventoryRow>;
-
 /** Read all validity summaries for the requested canonical genes in one indexed query. */
 export function geneValidity(db: SqlDb, ids: readonly string[]): Map<string, ValidityFact[]> {
   const result = new Map<string, ValidityFact[]>();
   if (!ids.length) return result;
   for (const row of db
-    .prepare(`SELECT assertion_id, hgnc_id, disease, mondo_id, moi, classification FROM validity_assertion
+    .prepare(`SELECT assertion_id, hgnc_id, disease, mondo_id, moi, classification, classification_date FROM validity_assertion
     WHERE hgnc_id IN (${ids.map(() => '?').join(',')}) ORDER BY date_key DESC, assertion_id`)
     .all(...ids)) {
-    const item = inventoryRow.parse(row);
+    const item = validityFact.parse(row);
     const facts = result.get(item.hgnc_id);
     if (facts) facts.push(item);
     else result.set(item.hgnc_id, [item]);

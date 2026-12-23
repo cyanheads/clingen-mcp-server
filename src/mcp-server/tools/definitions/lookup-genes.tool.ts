@@ -6,7 +6,7 @@ import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import { geneChoices } from '../../../tracks/curation-query.js';
 import { dosageSources, geneDosage, readContainingRegions } from '../../../tracks/dosage/dosage.js';
 import { containingRegions } from '../../../tracks/dosage/dosage-record.js';
-import { geneValidity, validityRow } from '../../../tracks/validity/validity.js';
+import { geneValidity, validityFact } from '../../../tracks/validity/validity.js';
 import {
   geneVariantCounts,
   variantCountsSchema,
@@ -30,16 +30,6 @@ const dosage = z
     evaluation_date: z.string().nullable().describe('Last evaluation date as published.'),
   })
   .describe('Paired dosage findings from one export.');
-const valid = validityRow
-  .pick({
-    assertion_id: true,
-    hgnc_id: true,
-    disease: true,
-    mondo_id: true,
-    moi: true,
-    classification: true,
-  })
-  .describe('A distinct validity assertion for this gene.');
 const action = z
   .object({
     hgnc_id: z.string().describe('HGNC identifier.'),
@@ -48,6 +38,8 @@ const action = z
     mondo: z.string().nullable().describe('Disease ID, where available.'),
     disease: z.string().nullable().describe('Disease label for this pair, where available.'),
     consensus: z.string().nullable().describe('Panel consensus for this pair.'),
+    release: z.string().nullable().describe('Release number of this curation, if published.'),
+    release_date: z.string().describe('Release date of this curation as published.'),
     retracted: z.boolean().describe('Whether this curation was retracted.'),
   })
   .describe('One actionability subject–disease pair.');
@@ -58,7 +50,9 @@ const found = z
     hgnc_id: z.string().describe('Stable HGNC ID.'),
     symbol: z.string().describe('Current approved gene symbol.'),
     validity: scope
-      .extend({ assertions: z.array(valid).describe('Distinct gene–disease validity assertions.') })
+      .extend({
+        assertions: z.array(validityFact).describe('Distinct gene–disease validity assertions.'),
+      })
       .describe('Gene–disease validity inventory.'),
     dosage: scope
       .extend({
@@ -197,7 +191,9 @@ export const lookupGenes = tool('clingen_lookup_genes', {
         const rows = view.db
           .prepare(
             `SELECT p.hgnc AS hgnc_id,p.context,p.doc AS curation_id,p.mondo,
-                NULLIF(n.disease,'') AS disease,p.consensus,c.withdrawn
+                NULLIF(n.disease,'') AS disease,p.consensus,c.withdrawn,
+                json_extract(c.data,'$.release') AS release,
+                json_extract(c.data,'$.release_date') AS release_date
               FROM action_pair p
               JOIN action_curation c ON c.context=p.context AND c.doc=p.doc
               LEFT JOIN action_names n ON n.rowid=p.rowid

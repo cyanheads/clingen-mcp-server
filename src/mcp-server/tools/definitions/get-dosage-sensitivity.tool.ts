@@ -14,6 +14,7 @@ import {
   paginationOutput,
 } from '../../../tracks/curation-query.js';
 import {
+  dosageAnomalyNotices,
   dosageSources,
   readContainingRegions,
   readDosageRecord,
@@ -298,6 +299,7 @@ export const getDosageSensitivityTool = tool(name, {
         notices.push(
           'Dosage interval coverage is partial. Some ClinGen curations lack coordinates on this assembly and were skipped.',
         );
+      notices.push(...rows.slice(0, page.limit).flatMap(dosageAnomalyNotices));
       if (!total) {
         const beforeScores = scoreSql.length
           ? countCuration(view.db, from, predicates.slice(0, -1)).total

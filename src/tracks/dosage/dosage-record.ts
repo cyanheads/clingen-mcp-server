@@ -87,6 +87,14 @@ export const dosageRow = z
   .describe('One curated gene or region with all contributing evidence.');
 export type DosageRecord = z.infer<typeof dosageRow>;
 
+/** A disease ID that a source lists in place of a MONDO ID. Stored with the record and reported in notices. */
+export const dosageAnomaly = z.object({
+  source: dosageAssertion.shape.source,
+  evidence: z.enum(['Haploinsufficiency', 'Triplosensitivity']),
+  disease_id: z.string(),
+});
+export type DosageAnomaly = z.infer<typeof dosageAnomaly>;
+
 const codePair = {
   hi_code: z.string().nullable().describe('Published haploinsufficiency code, if assigned.'),
   ts_code: z.string().nullable().describe('Published triplosensitivity code, if assigned.'),
@@ -98,6 +106,10 @@ export const containingRegion = z
     isca_id: z.string().describe('ClinGen region identifier.'),
     region_name: z.string().describe('Published ClinGen region name.'),
     ...codePair,
+    evaluation_date: z
+      .string()
+      .nullable()
+      .describe('Date the region was last evaluated, as published.'),
     report_url: z.string().describe('ClinGen dosage report for the region.'),
   })
   .describe('One curated region that fully contains a mapped gene location.');
@@ -114,6 +126,7 @@ const unmappedScore = z
   .object({
     source: dosageAssertion.shape.source,
     ...codePair,
+    evaluation_date: dosageAssertion.shape.evaluation_date,
   })
   .describe('One qualifying published score pair and its source.');
 

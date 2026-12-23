@@ -5,6 +5,7 @@ import type { SqlDb } from '../../store/contracts.js';
 import { resolveGene, resolveSourceGene } from '../../store/resolve-gene.js';
 import { curationTable } from '../curation-table.js';
 import {
+  type DosageAnomaly,
   type DosageAssertion,
   type DosageLocation,
   type DosageRecord,
@@ -24,8 +25,10 @@ export type DosageInput = Omit<
   assertion: DosageAssertion;
   location: DosageLocation | null;
   allowWebJoin?: true;
+  anomalies?: DosageAnomaly[];
 };
 
+const mondoIdPattern = /^MONDO:\d{7}$/;
 const reports = 'https://search.clinicalgenome.org/kb/gene-dosage/';
 const evidenceColumns = (name: string) => [
   `${name} Score`,
@@ -40,10 +43,11 @@ function ftpEvidence(
   mondo: Map<string, string>,
 ): Evidence {
   const [score = '', label = '', ...other] = evidenceColumns(name).map(field);
-  const mondoId = other.pop() || null;
+  const diseaseId = other.pop() ?? '';
+  const mondoId = mondoIdPattern.test(diseaseId) ? diseaseId : null;
   const pmids = other.flatMap((value) => value.split(/[\s,;\u200b]+/).filter(Boolean));
-  if (pmids.some((value) => !/^\d+$/.test(value)) || (mondoId && !/^MONDO:\d{7}$/.test(mondoId))) {
-    throw new Error('Invalid ClinGen dosage evidence identifier');
+  if (pmids.some((value) => !/^\d+$/.test(value))) {
+    throw new Error('Invalid ClinGen dosage PMID');
   }
   const code = score ? dosageCode(score) : null;
   const disease = mondoId ? mondo.get(mondoId) : undefined;
@@ -56,6 +60,16 @@ function ftpEvidence(
     mondo_id: mondoId,
     ...(disease !== undefined && { disease }),
   };
+}
+
+/** Collect published disease IDs that ftpEvidence leaves out because they are not MONDO IDs. */
+function diseaseIdAnomalies(field: (column: string) => string, source: FtpSource): DosageAnomaly[] {
+  return (['Haploinsufficiency', 'Triplosensitivity'] as const).flatMap((name) => {
+    const diseaseId = field(`${name} Disease ID`);
+    return diseaseId && !mondoIdPattern.test(diseaseId)
+      ? [{ source, evidence: name, disease_id: diseaseId }]
+      : [];
+  });
 }
 
 function webEvidence(label: string, category: 'web_hi_label' | 'web_ts_label'): Evidence {
@@ -104,7 +118,7 @@ export function mondoTitles(text: string | undefined): Map<string, string> {
     if (
       row.length !== 2 ||
       !id ||
-      !/^MONDO:\d{7}$/.test(id) ||
+      !mondoIdPattern.test(id) ||
       !title ||
       (titles.has(id) && titles.get(id) !== title)
     ) {
@@ -184,6 +198,7 @@ export function* ftpDosage(
         ts: ftpEvidence(field, 'Triplosensitivity', mondo),
         evaluation_date: evaluatedDate(field('Date Last Evaluated')),
       },
+      anomalies: diseaseIdAnomalies(field, source),
     };
     if (geneSource) {
       const gene = field('#Gene Symbol');

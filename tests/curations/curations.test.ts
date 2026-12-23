@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ZodType, z } from 'zod';
 import { getActionability as actionability } from '../../src/mcp-server/tools/definitions/get-actionability.tool.js';
 import { getDosageSensitivityTool as dosage } from '../../src/mcp-server/tools/definitions/get-dosage-sensitivity.tool.js';
@@ -66,6 +66,16 @@ function failure(result: ToolResult, code: number, reason: string, hint: string)
     error: { code, data: { reason, recovery: { hint: expect.stringContaining(hint) } } },
   });
   expect(textContent(result)).toContain(hint);
+}
+
+/** Replace one named cell in every row of a dosage TSV fixture that starts with the given key. */
+function withCell(tsv: string, key: string, column: string, value: string) {
+  const lines = tsv.split('\n').map((line) => line.split('\t'));
+  const index = lines[1]?.indexOf(column) ?? -1;
+  if (index < 0) throw new Error(`Unknown fixture column: ${column}`);
+  return lines
+    .map((cells) => (cells[0] === key ? cells.with(index, value) : cells).join('\t'))
+    .join('\n');
 }
 
 async function populate() {
@@ -299,6 +309,30 @@ describe('gene validity', () => {
   });
 });
 
+describe('gene validity dates without a time zone', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    { zone: 'Asia/Tokyo', date: '2025-01-02T00:00:00', total: 1 },
+    { zone: 'America/Los_Angeles', date: '2025-01-01T23:00:00', total: 0 },
+  ])(
+    'compares $date with classified_since in UTC on a host in $zone',
+    async ({ zone, date, total }) => {
+      vi.stubEnv('TZ', zone);
+      expect(new Date(date).toISOString()).not.toBe(`${date}.000Z`);
+      bodies.validity = validityCsv().replace('"2025-01-02"', `"${date}"`);
+      await populate();
+      const bounded = success(
+        await runToolContract(validity, { classified_since: '2025-01-02' }),
+        validity.output,
+      );
+      expect(bounded.total).toBe(total);
+      const all = success(await runToolContract(validity, { genes: ['ALPHA'] }), validity.output);
+      expect(all.items[0]).toMatchObject({ classification: 'Refuted', classification_date: date });
+    },
+  );
+});
+
 describe('dosage sensitivity', () => {
   it('reports each containing region on the selected assembly once without changing gene scores', async () => {
     const regionRow = z.string().parse(sourceBodies.dosage_region_grch38.split('\n').at(-1));
@@ -307,6 +341,12 @@ describe('dosage sensitivity', () => {
       regionRow.replace('ISCA-1', 'ISCA-2'),
       regionRow.replace('ISCA-1', 'ISCA-3').replace('chrX:200-250', 'chr2:100-200'),
     ].join('\n');
+    bodies.dosage_region_grch38 = withCell(
+      bodies.dosage_region_grch38,
+      'ISCA-1',
+      'Date Last Evaluated',
+      '2021-02-22',
+    );
     const [, , alphaRow] = sourceBodies.dosage_gene_grch38.split('\n');
     const secondContainedLocation = z
       .string()
@@ -323,6 +363,7 @@ describe('dosage sensitivity', () => {
       region_name: 'Example region',
       hi_code: null,
       ts_code: '-1',
+      evaluation_date: '2021-02-22',
       report_url: 'https://search.clinicalgenome.org/kb/gene-dosage/region/ISCA-1',
     };
     expect(result).toMatchObject({
@@ -371,7 +412,9 @@ describe('dosage sensitivity', () => {
 
   it('reports overlap only for matched locations and returns assembly-wide unmapped score pairs', async () => {
     const region = z.string().parse(sourceBodies.dosage_region_grch38.split('\n').at(-1));
-    const unmapped = region.replace('ISCA-1', 'ISCA-2').replace('chrX:200-250\t\t', 'tbd\t\t2');
+    const unmapped = region
+      .replace('ISCA-1', 'ISCA-2')
+      .replace('chrX:200-250\t\t', 'tbd\t2020-05-06\t2');
     bodies.dosage_region_grch38 = [sourceBodies.dosage_region_grch38, unmapped].join('\n');
     bodies.dosage_web = sourceBodies.dosage_web.replace(
       'Dosage Sensitivity Unlikely for Haploinsufficiency',
@@ -383,7 +426,7 @@ describe('dosage sensitivity', () => {
       beta.replace('tbd\t\t', 'tbd\t\t2'),
     );
     bodies.dosage_web +=
-      '\n"BETA","HGNC:200","No Evidence for Haploinsufficiency","Sufficient Evidence for Triplosensitivity","","2025-01-03"';
+      '\n"BETA","HGNC:200","No Evidence for Haploinsufficiency","Sufficient Evidence for Triplosensitivity","","2025-01-04"';
     await populate();
     const interval = {
       mode: 'interval',
@@ -399,21 +442,30 @@ describe('dosage sensitivity', () => {
         hgnc_id: 'HGNC:200',
         gene: 'BETA',
         assertions: [
-          { source: 'dosage_web', hi_code: '0', ts_code: '3' },
-          { source: 'dosage_gene_grch38', hi_code: '2', ts_code: '-1' },
+          { source: 'dosage_web', hi_code: '0', ts_code: '3', evaluation_date: '2025-01-04' },
+          { source: 'dosage_gene_grch38', hi_code: '2', ts_code: '-1', evaluation_date: null },
         ],
       },
       {
         kind: 'gene',
         hgnc_id: 'HGNC:300',
         gene: 'GAMMA',
-        assertions: [{ source: 'dosage_web', hi_code: '3', ts_code: null }],
+        assertions: [
+          { source: 'dosage_web', hi_code: '3', ts_code: null, evaluation_date: '2025-01-03' },
+        ],
       },
       {
         kind: 'region',
         isca_id: 'ISCA-2',
         region_name: 'Example region',
-        assertions: [{ source: 'dosage_region_grch38', hi_code: '2', ts_code: '-1' }],
+        assertions: [
+          {
+            source: 'dosage_region_grch38',
+            hi_code: '2',
+            ts_code: '-1',
+            evaluation_date: '2020-05-06',
+          },
+        ],
       },
     ];
     expect(first).toMatchObject({
@@ -850,6 +902,126 @@ describe('dosage sensitivity', () => {
     });
   });
 
+  it.each([
+    {
+      column: 'Haploinsufficiency Disease ID',
+      evidence: 'haploinsufficiency',
+      hi: { code: '30', pmids: ['PMID:123'], mondo_id: null },
+      ts: { code: '40', mondo_id: null },
+    },
+    {
+      column: 'Triplosensitivity Disease ID',
+      evidence: 'triplosensitivity',
+      hi: {
+        code: '30',
+        pmids: ['PMID:123'],
+        mondo_id: 'MONDO:0000001',
+        disease: 'Alpha disorder',
+      },
+      ts: { code: '40', raw_label: 'Dosage sensitivity unlikely', pmids: [], mondo_id: null },
+    },
+  ])(
+    'loads a gene file with a non-MONDO $evidence disease ID and reports the published value',
+    async ({ column, evidence, hi, ts }) => {
+      bodies.dosage_gene_grch38 = withCell(
+        sourceBodies.dosage_gene_grch38,
+        'OLDALPHA',
+        column,
+        'OMIM:1',
+      );
+      await populate();
+      const genes = success(
+        await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA', 'BETA'] }),
+        dosage.output,
+      );
+      expect(genes.items).toMatchObject([
+        { gene: 'OLDALPHA', hi, ts, locations: [{ chromosome: 'chrX' }, { chromosome: 'chrY' }] },
+        { gene: 'BETA', ts: { code: '-1' }, assertions: [{ source: 'dosage_gene_grch38' }] },
+      ]);
+      expect(genes.items[0]).not.toHaveProperty('anomalies');
+      expect(genes.notices).toEqual([
+        `dosage_gene_grch38 lists "OMIM:1" as the ${evidence} disease ID for OLDALPHA. It is not a valid MONDO ID, so mondo_id is null for that evidence.`,
+      ]);
+      expect(genes.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'dosage_gene_grch38', status: 'ready', failure: null }),
+        ]),
+      );
+      const unaffected = success(
+        await runToolContract(dosage, { mode: 'gene', genes: ['BETA'] }),
+        dosage.output,
+      );
+      expect(unaffected.notices).toEqual([]);
+    },
+  );
+
+  it('loads a region file with a non-MONDO disease ID and reports the published value', async () => {
+    bodies.dosage_region_grch38 = withCell(
+      sourceBodies.dosage_region_grch38,
+      'ISCA-1',
+      'Haploinsufficiency Disease ID',
+      'OMIM:600001',
+    );
+    await populate();
+    const result = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 250,
+        end: 250,
+      }),
+      dosage.output,
+    );
+    expect(result.items).toMatchObject([
+      { isca_id: 'ISCA-1', hi: { mondo_id: null }, ts: { code: '-1' } },
+    ]);
+    expect(result.notices).toContain(
+      'dosage_region_grch38 lists "OMIM:600001" as the haploinsufficiency disease ID for ISCA-1. It is not a valid MONDO ID, so mondo_id is null for that evidence.',
+    );
+  });
+
+  it.each([
+    {
+      problem: 'a renamed disease ID column',
+      change: (body: string) =>
+        body.replace('Haploinsufficiency Disease ID', 'Haploinsufficiency Disease'),
+    },
+    {
+      problem: 'a row with a missing column',
+      change: (body: string) => body.replace('\tMONDO:0000001', ''),
+    },
+    {
+      problem: 'a disease ID in a PMID column',
+      change: (body: string) =>
+        withCell(body, 'OLDALPHA', 'Haploinsufficiency PMID1', 'MONDO:0000001'),
+    },
+  ])('rejects a gene file with $problem and keeps the prior snapshot', async ({ change }) => {
+    await populate();
+    bodies.dosage_gene_grch38 = change(
+      withCell(sourceBodies.dosage_gene_grch38, 'OLDALPHA', 'Haploinsufficiency Score', '3'),
+    );
+    const refresh = await refreshMirror();
+    expect(refresh.status).toBe('partial');
+    expect(refresh.updated).not.toContain('dosage_gene_grch38');
+    const prior = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      dosage.output,
+    );
+    expect(prior.items).toMatchObject([
+      { gene: 'OLDALPHA', hi: { code: '30', mondo_id: 'MONDO:0000001' } },
+    ]);
+    expect(prior.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'dosage_gene_grch38',
+          status: 'stale',
+          failure: 'invalid_snapshot',
+        }),
+      ]),
+    );
+  });
+
   it('preserves web-only evidence and never combines filters across different assertions', async () => {
     await populate();
     const web = success(
@@ -1209,6 +1381,52 @@ describe('cross-track gene inventory', () => {
       { input: 'OLDALPHA', hgnc_id: 'HGNC:100' },
     ]);
     expect(result.items[5]).toEqual(result.items[0]);
+  });
+
+  it('dates validity assertions and actionability pairs as their full rows do', async () => {
+    bodies.actionability_pediatric = sourceBodies.actionability_pediatric.replace(
+      '"release":{"number":"2","date":"2025-01-01"}',
+      '"release":{"date":"Tue, 23 Sep 2025 00:00:00 -0000"}',
+    );
+    await populate();
+    const inventory = success(
+      await runToolContract(lookup, { genes: ['ALPHA', 'BETA'] }),
+      lookup.output,
+    );
+    expect(inventory.items).toMatchObject([
+      {
+        validity: {
+          assertions: [
+            { classification: 'Refuted', classification_date: '2025-01-02' },
+            { classification: 'Definitive', classification_date: '2025-01-01' },
+          ],
+        },
+        actionability: {
+          pairs: [
+            { curation_id: 'AC10', release: '2', release_date: '2025-01-01' },
+            { curation_id: 'AC11', release: '2', release_date: '2025-01-01' },
+            {
+              context: 'pediatric',
+              curation_id: 'AC10',
+              release: null,
+              release_date: 'Tue, 23 Sep 2025 00:00:00 -0000',
+            },
+          ],
+        },
+      },
+      { validity: { assertions: [{ classification: 'Limited', classification_date: null }] } },
+    ]);
+    const rows = success(
+      await runToolContract(actionability, { gene: 'ALPHA' }),
+      actionability.output,
+    );
+    expect(rows.items).toContainEqual(
+      expect.objectContaining({
+        context: 'pediatric',
+        release: null,
+        release_date: 'Tue, 23 Sep 2025 00:00:00 -0000',
+      }),
+    );
   });
 
   it('defers the untouched tail of the 50-item batch', async () => {

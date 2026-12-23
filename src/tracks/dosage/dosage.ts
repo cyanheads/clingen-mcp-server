@@ -7,6 +7,7 @@ import {
   containingRegion,
   type DosageAssembly,
   type DosageRecord,
+  dosageAnomaly,
   dosageAssemblies,
   dosageRow,
 } from './dosage-record.js';
@@ -118,6 +119,7 @@ function materialize(db: SqlDb, assembly: DosageAssembly, groups: Map<string, Do
       assertion,
       location: _location,
       allowWebJoin: _allowWebJoin,
+      anomalies: _anomalies,
       ...entity
     } = primary;
     const web = rows.find((row) => row.assertion.source === 'dosage_web');
@@ -138,7 +140,14 @@ function materialize(db: SqlDb, assembly: DosageAssembly, groups: Map<string, Do
       evaluation_date: assertion.evaluation_date,
       assertions,
     };
-    insertEntity.run(assembly, record.kind, key, record.hgnc_id ?? null, JSON.stringify(record));
+    const anomalies = rows.flatMap((row) => row.anomalies ?? []);
+    insertEntity.run(
+      assembly,
+      record.kind,
+      key,
+      record.hgnc_id ?? null,
+      JSON.stringify({ ...record, ...(anomalies.length > 0 && { anomalies }) }),
+    );
     for (const symbol of new Set(
       rows.flatMap((row) => (row.gene ? [row.gene.trim().toLowerCase()] : [])),
     )) {
@@ -204,6 +213,28 @@ export function readDosageRecord(row: Record<string, unknown>): DosageRecord {
   return dosageRow.parse(JSON.parse(z.string().parse(row.record_json)));
 }
 
+const recordAnomalies = dosageRow
+  .pick({ gene: true, isca_id: true })
+  .extend({ anomalies: z.array(dosageAnomaly).optional() });
+
+/** Describe each disease ID that a source lists for this record in place of a MONDO ID. */
+export function dosageAnomalyNotices(row: Record<string, unknown>): string[] {
+  const {
+    gene,
+    isca_id,
+    anomalies = [],
+  } = recordAnomalies.parse(JSON.parse(z.string().parse(row.record_json)));
+  // Pseudoautosomal genes repeat the same evidence on chrX and chrY.
+  return [
+    ...new Set(
+      anomalies.map(
+        ({ source, evidence, disease_id }) =>
+          `${source} lists ${JSON.stringify(disease_id)} as the ${evidence.toLowerCase()} disease ID for ${gene ?? isca_id}. It is not a valid MONDO ID, so mondo_id is null for that evidence.`,
+      ),
+    ),
+  ];
+}
+
 const containingRegionRow = containingRegion.extend({ gene_id: z.string() });
 
 /** Match any mapped gene location against same-chromosome regions in one query per result batch. */
@@ -227,6 +258,7 @@ export function readContainingRegions(
       json_extract(d.record_json, '$.region_name') AS region_name,
       json_extract(d.record_json, '$.hi.code') AS hi_code,
       json_extract(d.record_json, '$.ts.code') AS ts_code,
+      json_extract(d.record_json, '$.evaluation_date') AS evaluation_date,
       json_extract(d.record_json, '$.report_url') AS report_url
     FROM matches m
     JOIN dosage_entity d ON d.assembly = ? AND d.kind = 'region' AND d.entity_id = m.region_id
@@ -269,9 +301,9 @@ export function readUnmappedCurations(db: SqlDb, assembly: DosageAssembly) {
       hgnc_id,
       isca_id,
       region_name,
-      assertions: assertions.flatMap(({ source, hi, ts }) =>
+      assertions: assertions.flatMap(({ source, hi, ts, evaluation_date }) =>
         qualifyingDosageCodes.some((code) => code === hi.code || code === ts.code)
-          ? [{ source, hi_code: hi.code, ts_code: ts.code }]
+          ? [{ source, hi_code: hi.code, ts_code: ts.code, evaluation_date }]
           : [],
       ),
     };
