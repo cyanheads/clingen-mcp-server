@@ -61,7 +61,7 @@ The [ClinGen guide](skills/clingen-guide/SKILL.md) explains how to follow identi
 - At least one of `genes`, `disease` (MONDO ID or words in the disease name), `classification`, `moi`, `gcep` (an exact panel name from `clingen_list_reference`), or `classified_since` (inclusive UTC calendar date, `YYYY-MM-DD`). Filters combine with AND, and any listed gene can match. Validity and gene-mode dosage searches report each input in `filters.gene_resolutions`, including aliases and unresolved entries.
 - Disease selectors across the three disease searches accept both `MONDO:0001586` and `MONDO_0001586`. Validity accepts MOI codes and the inheritance names listed by the `moi` reference topic.
 - Up to 500 assertions per page (default 25), newest classification first, continued with `next_cursor`
-- Rows carry `classification`, `classification_date`, `moi`, `gcep`, `sop`, and the `report_url` that holds the evidence and scores; Disputed, Refuted, and No Known Disease Relationship assertions come back like any other
+- Rows carry `classification`, `classification_date`, `moi`, `gcep`, `sop`, and the `report_url` that holds the evidence and scores; Disputed, Refuted, and No Known Disease Relationship assertions come back like any other. A notice quotes any published disease ID that is not a valid MONDO ID, and `mondo_id` is null for that assertion
 
 ---
 
@@ -220,7 +220,7 @@ npx -y @cyanheads/clingen-mcp-server mirror:refresh
 npx -y @cyanheads/clingen-mcp-server mirror:verify
 ```
 
-`mirror:init` and `mirror:refresh` check every feed and publish changes. `mirror:verify` checks SQLite integrity, the schema version, and source coverage without contacting upstream. Each prints a JSON report and exits non-zero when a feed or the verification fails. `partial` means at least one feed failed, and `locked` means another process holds the refresh lease. Stdio starts a background refresh when no feed has passed a check in the last 24 hours. HTTP checks on a 24-hour timer. Both build an empty mirror at startup, and tools can use published snapshots during a refresh.
+`mirror:init` and `mirror:refresh` check every feed and publish changes. `mirror:verify` checks SQLite integrity, the schema version, and source coverage without contacting upstream. Each prints a JSON report and exits non-zero when a feed or the verification fails. `partial` means at least one feed failed, and `locked` means another process holds the refresh lease. Stdio starts a background refresh when no feed has passed a check in the last 24 hours. HTTP checks on a 24-hour timer. Both build an empty mirror at startup (and reset an older schema version to rebuild cleanly from upstream), and tools can use published snapshots during a refresh.
 
 ### Docker
 

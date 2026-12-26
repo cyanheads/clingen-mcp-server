@@ -4,7 +4,7 @@ description: Use clingen_* tools to trace ClinGen gene–disease, dosage, action
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -14,7 +14,7 @@ Use these keyless tools for published ClinGen expert-panel curations in constitu
 ## Identifiers
 
 - Use the approved symbol or HGNC ID from `clingen_lookup_genes` as the gene anchor. If a symbol resolves ambiguously, identify the intended gene among the returned HGNC candidates before searching.
-- Carry the exact MONDO ID from a validity assertion or another curation forward when following the same disease across tracks. An Actionability record can also identify a disease by its OMIM ID. Keep an Actionability curation ID from the gene inventory or Actionability results with its Adult or Pediatric context.
+- Carry the exact MONDO ID from a validity assertion or another curation forward when following the same disease across tracks. Validity, dosage, and variant rows leave `mondo_id` null when the source lists none or a value that is not a valid MONDO ID; check the tool's notices for the published value. An Actionability record can also identify a disease by its OMIM ID. Keep an Actionability curation ID from the gene inventory or Actionability results with its Adult or Pediatric context.
 - For the variant detail call, use the classification UUID returned by variant search. A CAid identifies an allele, and a ClinVar Variation ID identifies a ClinVar variation. Multiple published classifications can share an allele.
 
 ## Gates
