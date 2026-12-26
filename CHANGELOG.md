@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-25 · ⚠️ Breaking
+
+Retypes gene-validity mondo_id to nullable so non-MONDO disease IDs load cleanly, bumps the mirror schema to v2 with automatic reset, and parses ClinGen TSV feeds without quoting
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-12-23
 
 Variant detail reports Evidence Repository version history, summary entries carry their published dates, and a non-MONDO disease ID no longer stops gene dosage updates
