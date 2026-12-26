@@ -307,6 +307,204 @@ describe('gene validity', () => {
     const restarted = success(await runToolContract(validity, filters), validity.output);
     expect(restarted.items).toMatchObject([{ classification: 'Disputed' }]);
   });
+
+  it.each(['OMIM:1', 'mondo:0000001', 'ORPHA:123', 'MONDO:000123', ' '])(
+    'loads a validity feed with non-MONDO disease ID %j as null and reports the published value',
+    async (diseaseId) => {
+      bodies.validity = sourceBodies.validity.replace('"MONDO:0000001"', `"${diseaseId}"`);
+      await populate();
+      const firstPage = success(
+        await runToolContract(validity, { genes: ['ALPHA'], limit: 1 }),
+        validity.output,
+      );
+      expect(firstPage).toMatchObject({
+        total: 2,
+        items: [
+          {
+            assertion_id: 'CGGV:assertion_1',
+            disease: 'Rare, "Alpha" disorder',
+            mondo_id: null,
+          },
+        ],
+      });
+      expect(firstPage.items[0]).not.toHaveProperty('disease_id_anomaly');
+      const expectedNotice = `validity lists ${JSON.stringify(diseaseId)} as the disease ID for CGGV:assertion_1. It is not a valid MONDO ID, so mondo_id is null for that assertion.`;
+      expect(firstPage.notices).toContain(expectedNotice);
+      expect(firstPage.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'validity', status: 'ready', failure: null }),
+        ]),
+      );
+
+      const secondPage = success(
+        await runToolContract(validity, {
+          genes: ['ALPHA'],
+          limit: 1,
+          cursor: z.string().parse(firstPage.next_cursor),
+        }),
+        validity.output,
+      );
+      expect(secondPage.items).toMatchObject([
+        { assertion_id: 'CGGCIEX:assertion_1', mondo_id: 'MONDO:0000001' },
+      ]);
+      expect(secondPage.notices.some((notice) => notice.includes('not a valid MONDO ID'))).toBe(
+        false,
+      );
+
+      const byName = success(
+        await runToolContract(validity, { disease: 'Rare Alpha' }),
+        validity.output,
+      );
+      expect(byName.total).toBe(2);
+      expect(byName.notices).toContain(expectedNotice);
+
+      const unaffected = success(
+        await runToolContract(validity, { disease: 'MONDO:0000002' }),
+        validity.output,
+      );
+      expect(unaffected.total).toBe(1);
+      expect(unaffected.notices.some((notice) => notice.includes('not a valid MONDO ID'))).toBe(
+        false,
+      );
+
+      const inventory = success(await runToolContract(lookup, { genes: ['ALPHA'] }), lookup.output);
+      expect(inventory.items[0]).toMatchObject({
+        found: true,
+        validity: {
+          status: 'curated',
+          complete: true,
+          assertions: [
+            { assertion_id: 'CGGV:assertion_1', mondo_id: null },
+            { assertion_id: 'CGGCIEX:assertion_1', mondo_id: 'MONDO:0000001' },
+          ],
+        },
+      });
+    },
+  );
+
+  it('loads a validity row with a blank disease ID as null without an anomaly notice', async () => {
+    bodies.validity = sourceBodies.validity.replace('"MONDO:0000001"', '""');
+    await populate();
+    const result = success(await runToolContract(validity, { genes: ['ALPHA'] }), validity.output);
+    expect(result.items).toMatchObject([
+      { assertion_id: 'CGGV:assertion_1', mondo_id: null },
+      { assertion_id: 'CGGCIEX:assertion_1', mondo_id: 'MONDO:0000001' },
+    ]);
+    expect(result.notices.some((notice) => notice.includes('not a valid MONDO ID'))).toBe(false);
+    const inventory = success(await runToolContract(lookup, { genes: ['ALPHA'] }), lookup.output);
+    expect(inventory.items[0]).toMatchObject({
+      found: true,
+      validity: {
+        assertions: [
+          { assertion_id: 'CGGV:assertion_1', mondo_id: null },
+          { assertion_id: 'CGGCIEX:assertion_1', mondo_id: 'MONDO:0000001' },
+        ],
+      },
+    });
+  });
+
+  it.each([
+    {
+      problem: 'a renamed header column',
+      change: (body: string) => body.replace('"DISEASE ID (MONDO)"', '"DISEASE ID"'),
+    },
+    {
+      problem: 'a wrong row width',
+      change: (body: string) => body.replace(',"Example Alpha Panel"', ''),
+    },
+    {
+      problem: 'an invalid HGNC ID',
+      change: (body: string) => body.replace('"HGNC:100"', '"OMIM:100"'),
+    },
+    {
+      problem: 'an invalid ONLINE REPORT URL',
+      change: (body: string) =>
+        body.replace(
+          'https://search.clinicalgenome.org/kb/gene-validity/CGGV:assertion_1',
+          'https://example.invalid/report/1',
+        ),
+    },
+    {
+      problem: 'an empty required gene symbol',
+      change: (body: string) => body.replace('"ALPHA"', '""'),
+    },
+    {
+      problem: 'an unparseable classification date',
+      change: (body: string) => body.replace('"2025-01-02"', '"not-a-date"'),
+    },
+  ])('rejects a validity feed with $problem and keeps the prior snapshot', async ({ change }) => {
+    await populate();
+    bodies.validity = change(sourceBodies.validity.replace('"Refuted"', '"Disputed"'));
+    const refresh = await refreshMirror();
+    expect(refresh.status).toBe('partial');
+    expect(refresh.updated).not.toContain('validity');
+    const prior = success(await runToolContract(validity, { genes: ['ALPHA'] }), validity.output);
+    expect(prior.items).toMatchObject([
+      { assertion_id: 'CGGV:assertion_1', classification: 'Refuted', mondo_id: 'MONDO:0000001' },
+      { assertion_id: 'CGGCIEX:assertion_1', classification: 'Definitive' },
+    ]);
+    expect(prior.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'validity',
+          status: 'stale',
+          failure: 'invalid_snapshot',
+        }),
+      ]),
+    );
+  });
+
+  it('loads unquoted dosage, MONDO title and actionability consensus TSVs with leading quotes verbatim', async () => {
+    bodies.mondo_titles = 'MONDO:0000001\t"Alpha" disorder\n';
+    bodies.dosage_region_grch38 = sourceBodies.dosage_region_grch38.replace(
+      'Example region',
+      '"Example" region',
+    );
+    bodies.dosage_gene_grch38 = sourceBodies.dosage_gene_grch38.replace(
+      'Dosage sensitivity unlikely',
+      '"Dosage" sensitivity unlikely',
+    );
+    bodies.consensus_adult = sourceBodies.consensus_adult.replace(
+      'Alpha disorder',
+      '"Alpha" disorder',
+    );
+    await populate();
+    const region = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 200,
+        end: 250,
+      }),
+      dosage.output,
+    );
+    expect(region.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          gene: 'OLDALPHA',
+          hi: expect.objectContaining({ disease: '"Alpha" disorder' }),
+          ts: expect.objectContaining({ raw_label: '"Dosage" sensitivity unlikely' }),
+        }),
+        expect.objectContaining({
+          isca_id: 'ISCA-1',
+          region_name: '"Example" region',
+        }),
+      ]),
+    );
+    const acted = success(
+      await runToolContract(actionability, { curation_id: 'AC10', context: 'adult' }),
+      actionability.output,
+    );
+    expect(acted.items[0]?.subjects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          gene: 'OLDALPHA',
+          consensus: 'Strong',
+        }),
+      ]),
+    );
+  });
 });
 
 describe('gene validity dates without a time zone', () => {

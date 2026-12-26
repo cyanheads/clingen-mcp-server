@@ -11,7 +11,7 @@ import { hgncSchema, rebuildHgnc } from './rebuild-hgnc.js';
 import { resolveGenes } from './resolve-gene.js';
 import { type Connection, openSqlite, transaction } from './sqlite.js';
 
-const version = 1;
+const version = 2;
 const leaseMs = 120_000;
 const sourceIds = Object.keys(sourceUrls) as SourceId[];
 const mirrorSchema = `
@@ -121,6 +121,29 @@ function mirrorDatabaseError(cause: unknown) {
   );
 }
 
+function initializeSchema(writer: SqlDb, cohorts: readonly Cohort[]): void {
+  testFts(writer);
+  writer.exec(mirrorSchema);
+  writer.exec(hgncSchema);
+  const addSource = writer.prepare('INSERT INTO mirror_sources(id) VALUES (?)');
+  for (const id of sourceIds) addSource.run(id);
+  for (const cohort of cohorts) writer.exec(cohort.schema);
+  writer.exec(`PRAGMA user_version = ${version}`);
+}
+
+function dropUserTables(writer: SqlDb): void {
+  // Drop virtual tables first so SQLite removes FTS5 shadow tables before remaining tables.
+  for (const filter of ["sql LIKE 'CREATE VIRTUAL TABLE%'", "name NOT LIKE 'sqlite_%'"]) {
+    for (const row of writer
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND ${filter}`)
+      .all()) {
+      if (typeof row.name === 'string') {
+        writer.exec(`DROP TABLE IF EXISTS "${row.name.replaceAll('"', '""')}"`);
+      }
+    }
+  }
+}
+
 function open(): Connection {
   if (connection) return connection;
   const { path, cohorts } = configured();
@@ -129,21 +152,24 @@ function open(): Connection {
     mkdirSync(join(path, '..'), { recursive: true });
     db = openSqlite(path);
     const current = schemaVersion(db);
-    if (current === 0) {
+    if (current > version) {
+      throw new Error('Unsupported mirror schema version');
+    }
+    if (current < version) {
       db.exec('PRAGMA journal_mode = WAL');
       const writer = db;
-      transaction(writer, 'write', () => {
-        if (schemaVersion(writer) === version) return;
-        testFts(writer);
-        writer.exec(mirrorSchema);
-        writer.exec(hgncSchema);
-        const addSource = writer.prepare('INSERT INTO mirror_sources(id) VALUES (?)');
-        for (const id of sourceIds) addSource.run(id);
-        for (const cohort of cohorts) writer.exec(cohort.schema);
-        writer.exec(`PRAGMA user_version = ${version}`);
-      });
-    } else if (current !== version) {
-      throw new Error('Unsupported mirror schema version');
+      writer.exec('PRAGMA foreign_keys = OFF');
+      try {
+        transaction(writer, 'write', () => {
+          const active = schemaVersion(writer);
+          if (active === version) return;
+          if (active > version) throw new Error('Unsupported mirror schema version');
+          if (active > 0) dropUserTables(writer);
+          initializeSchema(writer, cohorts);
+        });
+      } finally {
+        writer.exec('PRAGMA foreign_keys = ON');
+      }
     }
     connection = db;
     return db;

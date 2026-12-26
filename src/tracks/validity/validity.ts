@@ -32,7 +32,12 @@ export const validityRow = z
     gene: z.string().describe('Gene symbol as published by ClinGen.'),
     hgnc_id: z.string().describe('Stable HGNC gene identifier.'),
     disease: z.string().describe('Published disease label.'),
-    mondo_id: z.string().describe('Canonical MONDO disease ID.'),
+    mondo_id: z
+      .string()
+      .nullable()
+      .describe(
+        'MONDO disease ID. Null when the source lists none or lists a value that is not a valid MONDO ID.',
+      ),
     moi: z.string().describe('Published mode-of-inheritance code.'),
     sop: z.string().nullable().describe('ClinGen standard operating procedure version.'),
     classification: z.string().describe('Published validity classification.'),
@@ -81,7 +86,8 @@ export const validityCohort: Cohort = {
   schema: `
     CREATE TABLE IF NOT EXISTS validity_assertion (
       assertion_id TEXT NOT NULL UNIQUE, gene TEXT NOT NULL, gene_key TEXT NOT NULL,
-      hgnc_id TEXT NOT NULL, disease TEXT NOT NULL, mondo_id TEXT NOT NULL,
+      hgnc_id TEXT NOT NULL, disease TEXT NOT NULL, mondo_id TEXT,
+      disease_id_anomaly TEXT,
       moi TEXT NOT NULL, moi_key TEXT NOT NULL, sop TEXT, classification TEXT NOT NULL,
       classification_key TEXT NOT NULL, classification_date TEXT, date_key TEXT NOT NULL,
       gcep TEXT, gcep_key TEXT, report_url TEXT NOT NULL
@@ -97,21 +103,24 @@ export const validityCohort: Cohort = {
     const csv = inputs.get('validity');
     if (!csv) return;
     const insert = db.prepare(
-      'INSERT INTO validity_assertion VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO validity_assertion VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
     for (const field of curationTable(csv, ',', headers)) {
-      const [gene, hgncId, disease, mondoId, moi, sop, classification, reportUrl, date, gcep] = [
-        field(headers[0]),
-        field(headers[1]),
-        field(headers[2]),
-        field(headers[3]),
-        field(headers[4]),
-        field(headers[5]),
-        field(headers[6]),
-        field(headers[7]),
-        field(headers[8]),
-        field(headers[9]),
-      ];
+      const [gene, hgncId, disease, rawDiseaseId, moi, sop, classification, reportUrl, date, gcep] =
+        [
+          field(headers[0]),
+          field(headers[1]),
+          field(headers[2]),
+          field(headers[3]),
+          field(headers[4]),
+          field(headers[5]),
+          field(headers[6]),
+          field(headers[7]),
+          field(headers[8]),
+          field(headers[9]),
+        ];
+      const mondoId = /^MONDO:\d{7}$/.test(rawDiseaseId) ? rawDiseaseId : null;
+      const diseaseIdAnomaly = rawDiseaseId && !mondoId ? rawDiseaseId : null;
       const assertionId =
         /^https:\/\/search\.clinicalgenome\.org\/kb\/gene-validity\/((?:CGGV|CGGCIEX):assertion_[\w.-]+)$/.exec(
           reportUrl,
@@ -124,7 +133,6 @@ export const validityCohort: Cohort = {
         !moi ||
         !classification ||
         !/^HGNC:\d+$/.test(hgncId) ||
-        !/^MONDO:\d{7}$/.test(mondoId) ||
         (timestamp !== undefined && !Number.isFinite(timestamp))
       ) {
         throw new Error('Invalid ClinGen gene validity row');
@@ -136,6 +144,7 @@ export const validityCohort: Cohort = {
         hgncId,
         disease,
         mondoId,
+        diseaseIdAnomaly,
         moi,
         moi.trim().toLowerCase(),
         sop || null,

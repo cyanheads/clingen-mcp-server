@@ -62,6 +62,7 @@ const outputFilters = z.object({
   gcep: z.string().optional().describe('Effective exact panel name.'),
   classified_since: selectors.classified_since,
 });
+const validityRecord = validityRow.extend({ disease_id_anomaly: z.string().nullable() });
 const guidance =
   'Relax the unmatched filters in clingen_get_gene_validity or check classifications, MOI codes and GCEPs with clingen_list_reference.';
 
@@ -200,7 +201,16 @@ export const getGeneValidityTool = tool(name, {
         ORDER BY date_key DESC, assertion_id LIMIT ?`)
         .all(...where.bindings, ...(after ? [after[0], after[0], after[1]] : []), page.limit + 1);
       const hasMore = rows.length > page.limit;
-      const items = rows.slice(0, page.limit).map((row) => validityRow.parse(row));
+      const anomalyNotices: string[] = [];
+      const items = rows.slice(0, page.limit).map((row) => {
+        const { disease_id_anomaly, ...item } = validityRecord.parse(row);
+        if (disease_id_anomaly !== null) {
+          anomalyNotices.push(
+            `validity lists ${JSON.stringify(disease_id_anomaly)} as the disease ID for ${item.assertion_id}. It is not a valid MONDO ID, so mondo_id is null for that assertion.`,
+          );
+        }
+        return item;
+      });
       const last = rows[page.limit - 1];
       const coverage = !genes || view.ready(['hgnc']);
       const diagnostics = genes
@@ -215,6 +225,7 @@ export const getGeneValidityTool = tool(name, {
       const notices = [
         ...page.notices,
         ...(diagnostics?.notices ?? []),
+        ...anomalyNotices,
         'Scores and evidence are on the linked assertion report.',
       ];
       if (!coverage) notices.push('HGNC is unavailable. Results may omit matches to gene aliases.');
