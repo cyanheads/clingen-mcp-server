@@ -6,7 +6,7 @@ import { parseDelimited } from '../shared/delimited.js';
 export function* curationTable(text: string, delimiter: ',' | '\t', columns: readonly string[]) {
   let header: string[] | undefined;
   let count = 0;
-  for (const row of parseDelimited(text, delimiter)) {
+  for (const row of parseDelimited(text, delimiter, { quoted: delimiter === ',' })) {
     if (!header) {
       if (columns.every((column) => row.includes(column))) {
         if (new Set(row).size !== row.length) throw new Error('Duplicate ClinGen report header');

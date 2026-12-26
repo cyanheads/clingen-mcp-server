@@ -53,8 +53,9 @@ describe('delimited ClinGen files', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it('preserves BOM, byte-split Unicode, CRLF, quoted delimiters and empty fields', async () => {
-    const body = '\uFEFFMONDO:0000001\t"A\té and ""quoted""\r\ncondition"\r\nMONDO:0000002\t';
+  it('preserves BOM, byte-split Unicode, CRLF, quoted delimiters and empty fields on quoted TSV feeds', async () => {
+    const body =
+      '\uFEFFhgnc_id\tsymbol\tprev_symbol\r\nHGNC:1\t"A\té and ""quoted""\r\nsymbol"\t"OLD1|OLD2"\r\nHGNC:2\tBETA\t';
     const bytes = new TextEncoder().encode(body);
     const fetchSource = vi.fn<typeof fetch>(
       async () =>
@@ -68,12 +69,7 @@ describe('delimited ClinGen files', () => {
           { headers: { 'content-length': String(bytes.length) } },
         ),
     );
-    const result = await downloadSource(
-      'mondo_titles',
-      fetchSource,
-      empty,
-      new AbortController().signal,
-    );
+    const result = await downloadSource('hgnc', fetchSource, empty, new AbortController().signal);
     expect(result).toMatchObject({
       kind: 'changed',
       count: 2,
@@ -83,42 +79,99 @@ describe('delimited ClinGen files', () => {
     });
     if (result.kind !== 'changed') throw new Error('Expected the complete TSV to be accepted');
     expect([...parseDelimited(result.body, '\t')]).toEqual([
-      ['MONDO:0000001', 'A\té and "quoted"\r\ncondition'],
-      ['MONDO:0000002', ''],
+      ['hgnc_id', 'symbol', 'prev_symbol'],
+      ['HGNC:1', 'A\té and "quoted"\r\nsymbol', 'OLD1|OLD2'],
+      ['HGNC:2', 'BETA', ''],
     ]);
+  });
+
+  it('preserves literal quotation marks verbatim on unquoted TSV feeds', async () => {
+    const raw =
+      '\uFEFFa\t"leading" word\t"unmatched\t"whole cell"\t"doubled ""quotes"""\r\nb\tplain\t\t\t';
+    expect([...parseDelimited(raw, '\t', { quoted: false })]).toEqual([
+      ['a', '"leading" word', '"unmatched', '"whole cell"', '"doubled ""quotes"""'],
+      ['b', 'plain', '', '', ''],
+    ]);
+
+    const body = [
+      'Variation\tSummary of interpretation',
+      'Var1\t"Likely" pathogenic by the panel\'s criteria.',
+      'Var2\t"Unmatched opening quote',
+      'Var3\t"Whole cell wrapped in quotes."',
+      'Var4\t"Panel note: ""Likely pathogenic""."',
+    ].join('\n');
+    const fetchSource = vi.fn<typeof fetch>(async () => new Response(body));
+    const result = await downloadSource(
+      'classifications',
+      fetchSource,
+      empty,
+      new AbortController().signal,
+    );
+    expect(result).toMatchObject({ kind: 'changed', count: 4 });
+    if (result.kind !== 'changed') throw new Error('Expected unquoted classifications TSV to pass');
+    expect([...parseDelimited(result.body, '\t', { quoted: false })].slice(1)).toEqual([
+      ['Var1', '"Likely" pathogenic by the panel\'s criteria.'],
+      ['Var2', '"Unmatched opening quote'],
+      ['Var3', '"Whole cell wrapped in quotes."'],
+      ['Var4', '"Panel note: ""Likely pathogenic""."'],
+    ]);
+
+    const mondoFetch = vi.fn<typeof fetch>(
+      async () => new Response('MONDO:0000001\t"Quoted" syndrome\n'),
+    );
+    expect(
+      await downloadSource('mondo_titles', mondoFetch, empty, new AbortController().signal),
+    ).toMatchObject({ kind: 'changed', count: 1 });
   });
 
   it.each([
     [
       'incomplete HTTP response',
+      'mondo_titles' as const,
       'MONDO:0000001\tJoined title',
       { 'content-length': '100' },
       empty,
       'download_failed',
     ],
-    ['unterminated quote', 'MONDO:0000001\t"Joined title', undefined, empty, 'invalid_snapshot'],
     [
-      'unexpected text after a quote',
-      'MONDO:0000001\t"Joined title"tail',
+      'unterminated quote on a quoted TSV',
+      'hgnc' as const,
+      'hgnc_id\tsymbol\nHGNC:1\t"Joined symbol',
       undefined,
       empty,
       'invalid_snapshot',
     ],
-    ['wrong column count', 'MONDO:0000001\tFirst\tExtra', undefined, empty, 'invalid_snapshot'],
-    ['empty source', '', undefined, empty, 'invalid_snapshot'],
+    [
+      'unexpected text after a quote on a quoted TSV',
+      'hgnc' as const,
+      'hgnc_id\tsymbol\nHGNC:1\t"Joined symbol"tail',
+      undefined,
+      empty,
+      'invalid_snapshot',
+    ],
+    [
+      'wrong column count',
+      'mondo_titles' as const,
+      'MONDO:0000001\tFirst\tExtra',
+      undefined,
+      empty,
+      'invalid_snapshot',
+    ],
+    ['empty source', 'mondo_titles' as const, '', undefined, empty, 'invalid_snapshot'],
     [
       'a large drop on a record boundary',
+      'mondo_titles' as const,
       'MONDO:0000001\tFirst\n',
       undefined,
       { ...empty, count: 4 },
       'invalid_snapshot',
     ],
-  ] as const)('rejects %s', async (_name, body, headers, previous, reason) => {
+  ] as const)('rejects %s', async (_name, source, body, headers, previous, reason) => {
     const fetchSource = vi.fn<typeof fetch>(
       async () => new Response(body, headers ? { headers } : undefined),
     );
     await expect(
-      downloadSource('mondo_titles', fetchSource, previous, new AbortController().signal),
+      downloadSource(source, fetchSource, previous, new AbortController().signal),
     ).resolves.toEqual({
       kind: 'failed',
       reason,

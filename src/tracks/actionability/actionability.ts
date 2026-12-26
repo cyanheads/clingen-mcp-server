@@ -43,7 +43,7 @@ type Consensus = z.infer<typeof tsvRow>;
 function consensusRows(text: string | undefined, context: string) {
   const groups = new Map<string, Consensus[]>();
   if (text === undefined) return groups;
-  const records = parseDelimited(text, '\t');
+  const records = parseDelimited(text, '\t', { quoted: false });
   const header = records.next().value;
   if (
     !header ||

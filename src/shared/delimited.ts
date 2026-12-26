@@ -1,12 +1,17 @@
 /** src/shared/delimited.ts — record iterator for ClinGen CSV and TSV bulk files. */
 
-/** Yields decoded records, preserving quoted whitespace, embedded newlines and empty cells. */
-export function* parseDelimited(text: string, delimiter: ',' | '\t'): Generator<string[], void> {
+/** Yields decoded records; set `quoted: false` for plain TSVs that treat `"` literally. */
+export function* parseDelimited(
+  text: string,
+  delimiter: ',' | '\t',
+  options?: { quoted?: boolean },
+): Generator<string[], void> {
+  const quoted = options?.quoted ?? true;
   let row: string[] = [];
   let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (pos < text.length) {
     let value: string;
-    if (text[pos] === '"') {
+    if (quoted && text[pos] === '"') {
       let start = ++pos;
       const parts: string[] = [];
       for (;;) {

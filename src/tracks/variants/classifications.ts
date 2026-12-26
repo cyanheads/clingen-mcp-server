@@ -110,7 +110,7 @@ const columns = [
 ] as const;
 
 function* classifications(text: string): Generator<Classification> {
-  const records = parseDelimited(text, '\t');
+  const records = parseDelimited(text, '\t', { quoted: false });
   const header = records.next().value;
   if (
     !header ||

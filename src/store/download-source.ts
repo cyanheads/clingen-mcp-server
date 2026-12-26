@@ -81,7 +81,7 @@ function inspect(
     if (!Array.isArray(values)) throw new Error('Expected an actionability array');
     return { count: values.length, publisherDate: null };
   }
-  const records = parseDelimited(body, csv ? ',' : '\t');
+  const records = parseDelimited(body, csv ? ',' : '\t', { quoted: csv || id === 'hgnc' });
   const first = firstHeader[id];
   let header: string[] | undefined;
   let count = 0;

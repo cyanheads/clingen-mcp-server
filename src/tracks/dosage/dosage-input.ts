@@ -112,7 +112,7 @@ function parseLocation(raw: string): DosageLocation | null {
 export function mondoTitles(text: string | undefined): Map<string, string> {
   const titles = new Map<string, string>();
   if (!text) return titles;
-  for (const row of parseDelimited(text, '\t')) {
+  for (const row of parseDelimited(text, '\t', { quoted: false })) {
     if (row.every((value) => !value)) continue;
     const [id, title] = row;
     if (

@@ -27,7 +27,7 @@ const alternateHgvs = 'NC_012345.1:g.456A>G';
 const registryHgvs = 'NM_012345.1:c.12-2A>G';
 const report = 'https://erepo.clinicalgenome.org/evrepo/ui/classification/';
 const guideline = 'https://cspec.genome.network/cspec/ui/svi/doc/GN123';
-const summary = 'Two observations support the assertion.\nPanel note: "reviewed".';
+const summary = 'Two observations support the assertion. Panel note: "reviewed".';
 const baseColumns = [
   'Variation',
   'ClinVar Variation Id',
@@ -50,8 +50,7 @@ const baseColumns = [
   'Evidence Repo Link',
   'Uuid',
 ];
-const tsv = (rows: string[][]) =>
-  rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join('\t')).join('\n');
+const tsv = (rows: string[][]) => rows.map((row) => row.join('\t')).join('\n');
 const mirrorBody = (interpretation = summary) =>
   tsv([
     baseColumns,
@@ -269,7 +268,7 @@ it('projects selected TSV fields while preserving complete headers and HGNC evid
 it.each(['OMIM:1', 'mondo:0001234', 'MONDO:000123', ' '])(
   'loads a feed with the disease ID "%s" and reports the published value',
   async (diseaseId) => {
-    classifications = mirrorBody().replace('"MONDO:0001234"', JSON.stringify(diseaseId));
+    classifications = mirrorBody().replace('\tMONDO:0001234\t', `\t${diseaseId}\t`);
     await seed();
     const result = await searchResult({ gene: 'NEWGENE' });
     expect(result).toMatchObject({
@@ -289,9 +288,33 @@ it.each(['OMIM:1', 'mondo:0001234', 'MONDO:000123', ' '])(
   },
 );
 
+it.each([
+  '"Likely" pathogenic by the panel\'s criteria.',
+  '"Likely pathogenic without a closing quote.',
+  '"Likely pathogenic by the panel\'s criteria."',
+  '"Panel note: ""Likely pathogenic""."',
+])(
+  'preserves interpretation summaries with leading or wrapped quotes verbatim: %s',
+  async (text) => {
+    classifications = mirrorBody(text);
+    await seed();
+    const searched = await searchResult({ gene: 'NEWGENE', fields: ['interpretation_summary'] });
+    expect(searched.total).toBe(3);
+    expect(searched.items[0]).toMatchObject({ uuid: first, interpretation_summary: text });
+    live.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const detailed = await runToolContract(detail, { uuids: [first] });
+    expect(JSON.parse(onlyText(detailed))).toEqual(detailed.structuredContent);
+    expect(detail.output.parse(detailed.structuredContent).items[0]).toMatchObject({
+      uuid: first,
+      found: true,
+      header: { interpretation_summary: text },
+    });
+  },
+);
+
 it('rejects a feed with a disease ID in another identifier column', async () => {
   await seed();
-  classifications = mirrorBody().replace('"CA123"', '"MONDO:0001234"');
+  classifications = mirrorBody().replace('\tCA123\t', '\tMONDO:0001234\t');
   expect(await refreshMirror()).toMatchObject({ status: 'partial', updated: [] });
   expect(await searchResult({ caid: 'CA123' })).toMatchObject({ total: 3 });
 });
@@ -311,11 +334,8 @@ it('matches criterion codes exactly and reports standalone misses', async () => 
 
 it('expands observed criterion codes by direction and keeps exact continuations compatible', async () => {
   classifications = mirrorBody()
-    .replace('"PS3_Strong,PP1"', '"PS3,PS3_Strong,PS30_Strong,PP1"')
-    .replace(
-      '"Likely Pathogenic"\t""\t""',
-      '"Likely Pathogenic"\t"PS3_Very Strong"\t"PS3_Moderate"',
-    );
+    .replace('\tPS3_Strong,PP1\t', '\tPS3,PS3_Strong,PS30_Strong,PP1\t')
+    .replace('\tLikely Pathogenic\t\t\t', '\tLikely Pathogenic\tPS3_Very Strong\tPS3_Moderate\t');
   await seed();
   const input = { criterion_met: 'ps3', limit: 1 };
   const exact = await searchResult(input);
@@ -383,7 +403,7 @@ it('lists observed criterion codes with exact directional counts and unchanged s
     'mirror_unavailable',
     'Inspect the sources topic',
   );
-  classifications = mirrorBody().replace('"PS3_Strong,PP1"', '"PS3_Very Strong,PP1,PP1"');
+  classifications = mirrorBody().replace('\tPS3_Strong,PP1\t', '\tPS3_Very Strong,PP1,PP1\t');
   await seed();
   const criteria = await runToolContract(listReference, { topic: 'criterion_codes' });
   const expected = [
@@ -628,7 +648,7 @@ it('rejects an ambiguous variant gene alias with candidates before trying live H
 });
 
 it('uses an exact published gene symbol when HGNC has no match', async () => {
-  classifications = mirrorBody().replace('"OLDGENE"', '"SOURCEGENE"');
+  classifications = mirrorBody().replace('\tOLDGENE\t', '\tSOURCEGENE\t');
   await seed();
   const result = await searchResult({ gene: 'sourcegene' });
   expect(result).toMatchObject({
@@ -726,10 +746,7 @@ it('distinguishes a confirmed Registry miss from an unavailable resolution', asy
 });
 
 it('joins protein Registry links and binds their normalized set to the cursor', async () => {
-  classifications = classifications.replace(
-    '"Earlier assertion"\t"12345"',
-    '"Earlier assertion"\t"23456"',
-  );
+  classifications = classifications.replace('Earlier assertion\t12345', 'Earlier assertion\t23456');
   await seed();
   useLiveClock();
   const hgvs = 'NP_000305.3:p.Glu256Ter';
