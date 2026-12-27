@@ -41,8 +41,29 @@ const document = z.object({
     })
     .optional(),
   statementOutcome: label.optional(),
-  assertionMethod: z.object({ '@id': nonempty.optional() }).optional(),
+  assertionMethod: z
+    .object({
+      '@id': nonempty.optional(),
+      label: z.unknown().optional(),
+      version: z.unknown().optional(),
+    })
+    .nullish(),
 });
+/** The guideline cited by this assertion, independent of the classification's own version. */
+export const specificationSchema = z
+  .object({
+    label: z.string().nullable().describe('Guideline name as cited by the panel, if supplied.'),
+    version: z
+      .string()
+      .nullable()
+      .describe('Specification version for clingen_get_criteria_specification, if supplied.'),
+    url: z
+      .string()
+      .nullable()
+      .describe('Published assertion method identifier or URL, if supplied.'),
+  })
+  .nullable()
+  .describe('Live assertion method. Null when the record or its guideline is unavailable.');
 const attribution = {
   evidence_item_id: z
     .string()
@@ -87,7 +108,13 @@ function* itemsIn(lines: readonly unknown[]): Generator<unknown, void> {
 export function parseSepio(
   value: unknown,
   uuid: string,
-): { header: VariantHeader; assessments: Assessment[] } | undefined {
+):
+  | {
+      header: VariantHeader;
+      assessments: Assessment[];
+      specification: z.infer<typeof specificationSchema>;
+    }
+  | undefined {
   try {
     const root = document.parse(value);
     if (root.uuid.toLowerCase() !== uuid) return undefined;
@@ -173,7 +200,15 @@ export function parseSepio(
       retracted: null,
       report_url: `https://erepo.clinicalgenome.org/evrepo/ui/classification/${uuid}`,
     };
-    return { header, assessments };
+    const method = root.assertionMethod;
+    const specification = method
+      ? {
+          label: nonempty.safeParse(method.label).data ?? null,
+          version: nonempty.safeParse(method.version).data ?? null,
+          url: method['@id'] ?? null,
+        }
+      : null;
+    return { header, assessments, specification };
   } catch (error) {
     if (error instanceof z.ZodError) return undefined;
     throw error;

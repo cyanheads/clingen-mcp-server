@@ -9,7 +9,7 @@ import {
   variantHeaderSchema,
 } from '../../../tracks/variants/classifications.js';
 import { criteria, criteriaFailure } from '../../../tracks/variants/live-evidence.js';
-import { assessmentSchema } from '../../../tracks/variants/sepio.js';
+import { assessmentSchema, specificationSchema } from '../../../tracks/variants/sepio.js';
 import { headers } from '../../../tracks/variants/variant-queries.js';
 import { versionHistories, versionHistoryShape } from '../../../tracks/variants/version-history.js';
 
@@ -36,6 +36,7 @@ const detailItem = z
           .enum(['mirror', 'live'])
           .describe('Whether the classification header came from the snapshot or the live record.'),
         ...versionHistoryShape,
+        specification: specificationSchema,
         assessments: z
           .array(assessmentSchema)
           .describe('Published criterion assessments in evidence order.'),
@@ -53,6 +54,7 @@ const detailItem = z
           .literal('mirror')
           .describe('Classification header from the current snapshot.'),
         ...versionHistoryShape,
+        specification: specificationSchema,
         reason: failure,
         guidance,
       })
@@ -165,6 +167,7 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
           header_source: header ? 'mirror' : 'live',
           header: header ?? result.header,
           ...history,
+          specification: result.specification,
           assessments: result.assessments,
         };
       }
@@ -177,6 +180,7 @@ export const getVariantClassifications = tool('clingen_get_variant_classificatio
           header_source: 'mirror',
           header,
           ...history,
+          specification: null,
           reason: result.reason,
           guidance:
             result.reason === 'not_found_upstream'

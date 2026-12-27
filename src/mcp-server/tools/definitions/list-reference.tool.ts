@@ -99,7 +99,7 @@ const criteria = [
   ['BP', 'Benign, supporting'],
   [
     'strength suffix',
-    'A suffix such as _Supporting or _Strong specifies the strength applied by the panel. Follow the classification guideline URL for the disease-specific rule.',
+    'A suffix such as _Supporting or _Strong specifies the strength applied by the panel. Pass the panel, the base code and the recorded specification version to clingen_get_criteria_specification for the published rule.',
   ],
 ] as const;
 
