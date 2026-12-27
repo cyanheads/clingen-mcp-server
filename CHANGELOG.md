@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-27
+
+Look up the released panel rules behind a ClinGen classification and read the evidence for an actionability report.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Retypes gene-validity mondo_id to nullable so non-MONDO disease IDs load cleanly, bumps the mirror schema to v2 with automatic reset, and parses ClinGen TSV feeds without quoting
