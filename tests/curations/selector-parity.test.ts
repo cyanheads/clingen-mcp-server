@@ -29,6 +29,14 @@ beforeAll(async () => {
       body,
     ]),
   );
+  sources.set(
+    sourceUrls.validity,
+    sourceBodies.validity.replaceAll(
+      'Example Alpha Panel',
+      "Alpha-Beta's Gene Curation Expert Panel",
+    ),
+  );
+  sources.set(sourceUrls.hgnc, sourceBodies.hgnc.replace('OLDALPHA', 'OLDALPHA|A/B'));
   const adult = sourceCurations.parse(JSON.parse(sourceBodies.actionability_adult));
   const withdrawal = adult.find(({ docId }) => docId === 'AC11')?.context.Adult?.genes?.[0]
     ?.diseases[0];
@@ -70,7 +78,13 @@ function failure(result: Result, reason: string, hint: string) {
 }
 
 it('preserves condition search forms, existing selectors and candidate ID order', async () => {
-  for (const condition of ['mOnDo:0000001', '0000001', 'OMIM:600001', 'Alpha disorder']) {
+  for (const condition of [
+    'mOnDo:0000001',
+    '0000001',
+    'OMIM:600001',
+    'omim : 600001',
+    'Alpha disorder',
+  ]) {
     const first = success(
       await runToolContract(actionability, { condition, limit: 1 }),
       actionability.output,
@@ -94,7 +108,7 @@ it('preserves condition search forms, existing selectors and candidate ID order'
     { reason: 'unknown_gene', candidates: [] },
   ]);
   const exact = success(
-    await runToolContract(validity, { disease: 'mOnDo:0000001', moi: ' aD ' }),
+    await runToolContract(validity, { disease: 'mOnDo : 0000001', moi: ' aD ' }),
     validity.output,
   );
   expect(exact.total).toBe(2);
@@ -113,7 +127,7 @@ it.each([
   { tool: actionability, key: 'condition', total: 3, cap: 100, hint: 'clingen_list_reference' },
   { tool: variant, key: 'condition', total: 2, cap: 500, hint: 'accepted selector forms' },
 ] as const)(
-  '$tool.name continues from colon-form and underscore-form MONDO IDs',
+  '$tool.name continues across equivalent MONDO IDs and separator spacing',
   async ({ tool, key, total, cap, hint }) => {
     const first = success(await runToolContract(tool, { [key]: 'MONDO:0000001', limit: 1 }), page);
     expect(first.total).toBe(total);
@@ -123,7 +137,19 @@ it.each([
       page,
     );
     expect(mixedColon.next_cursor).toBe(first.next_cursor);
-    for (const selector of ['mOnDo_0000001', 'MONDO_0000001']) {
+    for (const selector of [
+      'mOnDo_0000001',
+      'MONDO_0000001',
+      '0000001',
+      'MONDO 0000001',
+      'MONDO: 0000001',
+      'mondo :\t0000001',
+      'MONDO _ 0000001',
+      'MONDO- 0000001',
+      'mondo-0000001',
+      'http://purl.obolibrary.org/obo/MONDO_0000001',
+      'https://purl.obolibrary.org/obo/MONDO_0000001',
+    ]) {
       const aliased = success(await runToolContract(tool, { [key]: selector, limit: 1 }), page);
       expect(aliased).toEqual(first);
       const next = success(
@@ -138,6 +164,207 @@ it.each([
     failure(await runToolContract(tool, { [key]: 'MONDO:1' }), 'invalid_filter', hint);
   },
 );
+
+it.each([
+  {
+    tool: validity,
+    input: { disease: 'MONDO:0000001' },
+    blank: { genes: '', classified_since: '', limit: '', cursor: '' },
+  },
+  {
+    tool: dosage,
+    input: { mode: 'gene', genes: ['ALPHA'] },
+    blank: { assembly: '', start: '', end: '', limit: '', cursor: '' },
+  },
+  {
+    tool: dosage,
+    input: { mode: 'interval', assembly: 'GRCh38', chromosome: '1', start: 1, end: 100 },
+    blank: { genes: '' },
+  },
+  {
+    tool: actionability,
+    input: { gene: 'ALPHA' },
+    blank: { context: '', include_retracted: '', limit: '' },
+  },
+  {
+    tool: variant,
+    input: { condition: 'Alpha' },
+    blank: { published_since: '', any_strength: '', exclude_retracted: '', fields: '', limit: '' },
+  },
+])(
+  '$tool.name uses the same defaults for blank and omitted form fields',
+  async ({ tool, input, blank }) => {
+    const control = await runToolContract(tool, input);
+    success(control, page);
+    const form: Record<string, unknown> = { ...input, ...blank };
+    const result = await runToolContract(tool, form);
+    success(result, page);
+    expect(result.structuredContent).toEqual(control.structuredContent);
+  },
+);
+
+it('still requires an assembly for interval search and rejects a malformed nonblank assembly', async () => {
+  const submit = (fields: Record<string, string>) =>
+    runToolContract(dosage, { mode: 'interval', chromosome: '1', start: 1, end: 100, ...fields });
+  const missing = await submit({ assembly: '' });
+  expect(text(missing)).toContain('Interval mode requires assembly');
+  expect(missing.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_filter' } },
+  });
+  const invalid = await submit({ assembly: 'hg38' });
+  expect(invalid.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_arguments' } },
+  });
+  expect(text(invalid)).toContain('assembly');
+});
+
+it.each([
+  { tool: validity, base: {} },
+  { tool: dosage, base: { mode: 'gene' } },
+])(
+  '$tool.name keeps ordered resolutions and skips only malformed members',
+  async ({ tool, base }) => {
+    const genes = ['bad value', ' alpha ', '', 'OLDALPHA', 'SHARED', '7q11.23', 'NOPE', ' alpha '];
+    const result = await runToolContract(tool, { ...base, genes });
+    const control = success(await runToolContract(tool, { ...base, genes: ['ALPHA'] }), page);
+    expect(control.total).toBeGreaterThan(0);
+    expect(success(result, page)).toEqual(control);
+    expect(result.structuredContent).toMatchObject({
+      filters: {
+        genes: ['ALPHA', 'OLDALPHA', 'SHARED', 'NOPE', 'ALPHA'],
+        gene_resolutions: [
+          'unmatched',
+          'resolved',
+          'unmatched',
+          'resolved',
+          'ambiguous',
+          'unmatched',
+          'unmatched',
+          'resolved',
+        ].map((status, index) => ({ input: genes[index], status })),
+      },
+      notices: expect.arrayContaining([
+        'Not HGNC symbols or IDs, skipped: "bad value", "", "7q11.23".',
+        expect.stringContaining('NOPE'),
+      ]),
+    });
+    const rejected = await runToolContract(tool, { ...base, genes: ['', 'BRCA 1', '7q11.23'] });
+    expect(rejected.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_filter' } },
+    });
+    expect(text(rejected)).toContain('"", "BRCA 1", "7q11.23"');
+  },
+);
+
+it.each([
+  { tool: validity, key: 'disease', total: 2 },
+  { tool: actionability, key: 'condition', total: 3 },
+  { tool: variant, key: 'condition', total: 2 },
+])('$tool.name distinguishes standalone IDs from disease words', async ({ tool, key, total }) => {
+  for (const label of [
+    'OMIM:600001',
+    '600001',
+    'MIM:600001',
+    'DOID:51',
+    'ORPHA:716',
+    'Orphanet_716',
+    'MedGen:C001',
+    'UMLS C001',
+    'GARD-123',
+    'MONDO_123',
+    'MONDO: 123',
+    'MONDO:foo bar',
+    'OMIM : 123',
+    'MIM : 600001',
+    'DOID_ 51',
+    'ORPHA: 716',
+    'Orphanet- 716',
+    'MedGen : C001',
+    'UMLS: C001',
+    'GARD :123',
+    '12345678',
+  ]) {
+    if (tool === actionability && ['OMIM:600001', '600001'].includes(label)) continue;
+    const failed = await runToolContract(tool, { [key]: label });
+    expect(failed.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_filter' } },
+    });
+    expect(text(failed)).toContain('MONDO');
+  }
+  for (const label of ['LQT3', 'trisomy 21', 'dilated cardiomyopathy 1S']) {
+    expect(success(await runToolContract(tool, { [key]: label }), page).total).toBe(0);
+  }
+  const control = success(await runToolContract(tool, { [key]: 'Alpha disorder' }), page);
+  expect(control.total).toBe(total);
+  for (const label of [
+    "Alpha's disorder",
+    'Alpha’s disorder',
+    'Alphaʼs disorder',
+    'Álpha disorder',
+    'Alphá disorder',
+    'AlphA’S disorder',
+  ]) {
+    expect(success(await runToolContract(tool, { [key]: label }), page)).toEqual(control);
+  }
+  expect(success(await runToolContract(tool, { [key]: 'Alpha disorder S' }), page).total).toBe(0);
+});
+
+it.each([
+  {
+    tool: validity,
+    key: 'gcep',
+    full: "Alpha-Beta's Gene Curation Expert Panel",
+    aliases: ['ALPHA–Beta’s GCEP', "Alpha-Beta's"],
+    partial: 'Beta',
+    topic: 'gceps',
+  },
+  {
+    tool: variant,
+    key: 'vcep',
+    full: 'Example VCEP',
+    aliases: ['Example', 'Example   Variant Curation Expert Panel'],
+    partial: 'Exam',
+    topic: 'vceps',
+  },
+])(
+  '$tool.name selects only whole panel names, hints on misses and binds equivalent names to one cursor',
+  async ({ tool, key, full, aliases, partial, topic }) => {
+    const first = success(await runToolContract(tool, { [key]: full, limit: 1 }), page);
+    expect(first.total).toBe(2);
+    for (const alias of aliases) {
+      const aliased = success(await runToolContract(tool, { [key]: alias, limit: 1 }), page);
+      expect(aliased).toEqual(first);
+      expect(
+        success(
+          await runToolContract(tool, {
+            [key]: alias,
+            cursor: z.string().min(1).parse(first.next_cursor),
+          }),
+          page,
+        ).items,
+      ).toHaveLength(1);
+    }
+    const miss = await runToolContract(tool, { [key]: partial });
+    expect(success(miss, page).total).toBe(0);
+    expect(text(miss)).toContain(tool === validity ? full : topic);
+    const combined = await runToolContract(tool, {
+      [key]: full,
+      classification: tool === validity ? 'Limited' : 'Likely Pathogenic',
+    });
+    expect(success(combined, page).total).toBe(0);
+    expect(text(combined)).not.toContain('Similar:');
+  },
+);
+
+it('keeps a registered historical alias with punctuation in a mixed batch', async () => {
+  const result = await runToolContract(validity, { genes: ['A/B', 'bad value'] });
+  expect(success(result, page).total).toBe(2);
+  expect(result.structuredContent).toMatchObject({
+    filters: {
+      gene_resolutions: [{ status: 'resolved', symbol: 'ALPHA' }, { status: 'unmatched' }],
+    },
+  });
+});
 
 it('accepts every advertised MOI label and binds labels to the matching code', async () => {
   const { entries } = success(await runToolContract(reference, { topic: 'moi' }), reference.output);

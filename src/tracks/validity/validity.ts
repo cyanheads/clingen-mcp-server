@@ -96,7 +96,7 @@ export const validityCohort: Cohort = {
     CREATE INDEX IF NOT EXISTS validity_symbol ON validity_assertion(gene_key);
     CREATE INDEX IF NOT EXISTS validity_mondo ON validity_assertion(mondo_id);
     CREATE INDEX IF NOT EXISTS validity_page ON validity_assertion(date_key DESC, assertion_id);
-    CREATE VIRTUAL TABLE IF NOT EXISTS validity_disease USING fts5(disease, tokenize='unicode61 remove_diacritics 0');
+    CREATE VIRTUAL TABLE IF NOT EXISTS validity_disease USING fts5(disease, tokenize='unicode61 remove_diacritics 2 separators ''ʼ''');
   `,
   rebuild(db, inputs) {
     db.exec('DELETE FROM validity_disease; DELETE FROM validity_assertion;');

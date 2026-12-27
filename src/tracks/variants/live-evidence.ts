@@ -1,26 +1,12 @@
 /** src/tracks/variants/live-evidence.ts — fixed-host, paced requests for registry identities and SEPIO. */
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import type { VariantHeader } from './classifications.js';
-import { getJson } from './live-request.js';
-import { type Assessment, parseSepio } from './sepio.js';
-import type { HgvsResolution } from './variant-queries.js';
+import { createLivePacer, getJson } from './live-request.js';
+import { parseSepio } from './sepio.js';
+import type { AlleleResolution } from './variant-queries.js';
 
-const evidencePacer = createPacer({
-  name: 'clingen-evidence',
-  maxConcurrent: 2,
-  minStartGapMs: 150,
-  maxQueueDepth: 40,
-  cooldown: { baseMs: 500, maxMs: 3_000 },
-});
-const registryPacer = createPacer({
-  name: 'clingen-registry',
-  maxConcurrent: 2,
-  minStartGapMs: 150,
-  maxQueueDepth: 40,
-  cooldown: { baseMs: 500, maxMs: 3_000 },
-});
+const evidencePacer = createLivePacer('clingen-evidence');
+const registryPacer = createLivePacer('clingen-registry');
 const maxRegistryBytes = 2 * 1024 * 1024;
 const maxEvidenceBytes = 8 * 1024 * 1024;
 
@@ -33,8 +19,8 @@ const registryRejection = z.object({
   errorType: z.string().trim().min(1),
   message: z.string().trim().min(1),
 });
-type RegistryResolution =
-  HgvsResolution | { rejected: z.infer<typeof registryRejection> } | { proteinAllele: string };
+type Rejection = { rejected: z.infer<typeof registryRejection>; selector: 'hgvs' | 'gnomad_id' };
+type RegistryResolution = AlleleResolution | Rejection | { proteinAllele: string };
 
 /** Extract usable links without making optional external records part of identity validation. */
 function proteinResolution(proteinAllele: string, json: unknown): RegistryResolution {
@@ -53,34 +39,104 @@ function proteinResolution(proteinAllele: string, json: unknown): RegistryResolu
   };
 }
 
-/** Resolves a local HGVS miss without treating unexpected responses as absent alleles. */
-export async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<RegistryResolution> {
-  const url = new URL('https://reg.clinicalgenome.org/allele');
-  url.searchParams.set('hgvs', hgvs);
-  try {
-    const response = await getJson(url, registryPacer, maxRegistryBytes, signal, true);
-    if (response.kind === 'response' && response.status === 400) {
-      const rejected = registryRejection.safeParse(response.json);
-      if (rejected.success) return { rejected: rejected.data };
-    }
-    if (response.kind === 'response' && response.status === 200) {
-      const identity = registryIdentity.safeParse(response.json);
-      if (identity.success) {
-        if (identity.data['@id'] === '_:CA') return { resolved_via: 'unresolved' };
-        const allele = /^https?:\/\/reg\.genome\.network\/allele\/((?:CA|PA)\d+)$/.exec(
-          identity.data['@id'],
-        )?.[1];
-        if (allele?.startsWith('PA')) return proteinResolution(allele, response.json);
-        if (allele) return { resolved_via: 'allele_registry', caid: allele };
-      }
-    }
-  } catch (error) {
-    signal.throwIfAborted();
-    if (!(error instanceof McpError)) throw error;
-  }
-  throw serviceUnavailable('The Allele Registry lookup could not be confirmed.', {
+function unavailable() {
+  return serviceUnavailable('The Allele Registry lookup could not be confirmed.', {
     reason: 'allele_resolution_unavailable',
   });
+}
+
+const allelePage = z.array(registryIdentity);
+const registryId = /^https?:\/\/reg\.genome\.network\/allele\/((?:CA|PA)\d+)$/;
+
+async function resolveExternal(
+  selector: 'rsid' | 'gnomad_id',
+  value: string,
+  signal: AbortSignal,
+): Promise<string[] | Rejection> {
+  const url = new URL('https://reg.clinicalgenome.org/alleles');
+  if (selector === 'rsid') url.searchParams.set('dbSNP.rs', value.slice(2));
+  else url.searchParams.set('gnomAD_4.id', value);
+  url.searchParams.set('fields', 'none+@id');
+  const pageSize = 100;
+  url.searchParams.set('limit', String(pageSize));
+  const ids = new Set<string>();
+  for (let skip = 0; ; skip += pageSize) {
+    url.searchParams.set('skip', String(skip));
+    const response = await getJson(new URL(url), registryPacer, maxRegistryBytes, signal, true);
+    if (response.kind !== 'response') throw unavailable();
+    const page = allelePage.safeParse(response.json);
+    if (!page.success || response.status !== 200) {
+      const rejection = registryRejection.safeParse(response.json);
+      if (
+        !skip &&
+        selector === 'gnomad_id' &&
+        rejection.success &&
+        rejection.data.errorType === 'IncorrectReferenceAllele'
+      ) {
+        return { rejected: rejection.data, selector };
+      }
+      throw unavailable();
+    }
+    if (page.data.length > pageSize) throw unavailable();
+    for (const item of page.data) {
+      const id = registryId.exec(item['@id'])?.[1];
+      if (!id?.startsWith('CA')) throw unavailable();
+      ids.add(id);
+    }
+    if (page.data.length < pageSize) return [...ids].sort();
+  }
+}
+
+async function resolveHgvs(hgvs: string, signal: AbortSignal): Promise<RegistryResolution> {
+  const url = new URL('https://reg.clinicalgenome.org/allele');
+  url.searchParams.set('hgvs', hgvs);
+  const response = await getJson(url, registryPacer, maxRegistryBytes, signal, true);
+  if (response.kind !== 'response') throw unavailable();
+  if (response.status === 400) {
+    const rejected = registryRejection.safeParse(response.json);
+    if (!rejected.success) throw unavailable();
+    return { rejected: rejected.data, selector: 'hgvs' };
+  }
+  const id = registryIdentity.safeParse(response.json).data?.['@id'];
+  if (!id) throw unavailable();
+  if (id === '_:CA') return { resolved_via: 'unresolved' };
+  const allele = registryId.exec(id)?.[1];
+  if (!allele) throw unavailable();
+  if (allele.startsWith('PA')) return proteinResolution(allele, response.json);
+  return { resolved_via: 'allele_registry', caid: allele };
+}
+
+/** One deadline spans the shared Registry queue, retries and all pages for these selectors. */
+export async function resolveAlleles(
+  selectors: { hgvs: string | undefined; rsid: string | undefined; gnomad_id: string | undefined },
+  signal: AbortSignal,
+): Promise<RegistryResolution> {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 45_000);
+  const budget = AbortSignal.any([signal, stop.signal]);
+  try {
+    const [hgvs, rsid, gnomad] = await Promise.all([
+      selectors.hgvs ? resolveHgvs(selectors.hgvs, budget) : undefined,
+      selectors.rsid ? resolveExternal('rsid', selectors.rsid, budget) : undefined,
+      selectors.gnomad_id ? resolveExternal('gnomad_id', selectors.gnomad_id, budget) : undefined,
+    ]);
+    budget.throwIfAborted();
+    if (hgvs && ('rejected' in hgvs || 'proteinAllele' in hgvs)) return hgvs;
+    if (rsid && 'rejected' in rsid) return rsid;
+    if (gnomad && 'rejected' in gnomad) return gnomad;
+    return {
+      ...(hgvs ?? { resolved_via: 'allele_registry_ids' as const }),
+      ...(rsid && { rsid }),
+      ...(gnomad && { gnomad_id: gnomad }),
+    };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!budget.aborted && !(error instanceof McpError)) throw error;
+    throw unavailable();
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+  }
 }
 
 export const criteriaFailure = z.enum([
@@ -91,7 +147,7 @@ export const criteriaFailure = z.enum([
   'invalid_response',
 ]);
 type CriteriaResult =
-  | { kind: 'live'; header: VariantHeader; assessments: Assessment[] }
+  | ({ kind: 'live' } & NonNullable<ReturnType<typeof parseSepio>>)
   | { kind: 'unavailable'; reason: z.infer<typeof criteriaFailure> };
 
 /** Retrieves and validates live evidence against one exact classification UUID. */

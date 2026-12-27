@@ -11,7 +11,7 @@ import { hgncSchema, rebuildHgnc } from './rebuild-hgnc.js';
 import { resolveGenes } from './resolve-gene.js';
 import { type Connection, openSqlite, transaction } from './sqlite.js';
 
-const version = 2;
+const version = 3;
 const leaseMs = 120_000;
 const sourceIds = Object.keys(sourceUrls) as SourceId[];
 const mirrorSchema = `

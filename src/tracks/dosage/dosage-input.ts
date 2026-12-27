@@ -6,6 +6,7 @@ import { resolveGene, resolveSourceGene } from '../../store/resolve-gene.js';
 import { curationTable } from '../curation-table.js';
 import {
   type DosageAnomaly,
+  type DosageAssembly,
   type DosageAssertion,
   type DosageLocation,
   type DosageRecord,
@@ -90,9 +91,12 @@ function evaluatedDate(value: string): string | null {
   return value || null;
 }
 
-function parseLocation(raw: string): DosageLocation | null {
+function parseLocation(raw: string, source: 'ftp' | 'web'): DosageLocation | null {
   if (!raw || raw.toLowerCase() === 'tbd') return null;
-  const match = /^([^:]+):(\d+)-(\d+)$/.exec(raw);
+  const match =
+    source === 'web'
+      ? /^([^:]+):\s*(\d+)\s*-\s*(\d+)$/.exec(raw.trim())
+      : /^([^:]+):(\d+)-(\d+)$/.exec(raw);
   const chromosome = match?.[1] ? dosageChromosome(match[1]) : null;
   const start = Number(match?.[2]);
   const end = Number(match?.[3]);
@@ -103,6 +107,7 @@ function parseLocation(raw: string): DosageLocation | null {
     start < 1 ||
     end < start
   ) {
+    if (source === 'web') return null;
     throw new Error('Invalid ClinGen dosage genomic location');
   }
   return { chromosome, start, end };
@@ -130,18 +135,22 @@ export function mondoTitles(text: string | undefined): Map<string, string> {
 }
 
 /** Read the accession and named score columns in a web dosage export. */
-export function* webDosage(text: string): Generator<DosageInput> {
+export function* webDosage(text: string, assembly: DosageAssembly): Generator<DosageInput> {
   const headers = [
-    'GENE SYMBOL',
-    'HGNC ID',
+    'GENE/REGION',
+    'HGNC/ISCA',
+    'GRCh37',
+    'GRCh38',
     'HAPLOINSUFFICIENCY',
     'TRIPLOSENSITIVITY',
     'ONLINE REPORT',
     'DATE',
   ];
   for (const field of curationTable(text, ',', headers)) {
-    const gene = field('GENE SYMBOL');
-    const id = field('HGNC ID');
+    const gene = field('GENE/REGION');
+    const id = field('HGNC/ISCA');
+    // Region membership and scores come exclusively from the assembly-specific FTP feed.
+    if (/^ISCA-\d+$/.test(id)) continue;
     const reportUrl = field('ONLINE REPORT');
     if (!gene || !/^HGNC:\d+$/.test(id) || (reportUrl && reportUrl !== reports + id)) {
       throw new Error('Invalid ClinGen web dosage identity');
@@ -153,7 +162,7 @@ export function* webDosage(text: string): Generator<DosageInput> {
       hgnc_id: id,
       report_url: reportUrl || reports + id,
       cytoband: null,
-      location: null,
+      location: parseLocation(field(assembly), 'web'),
       assertion: {
         source: 'dosage_web',
         gene,
@@ -191,7 +200,7 @@ export function* ftpDosage(
   for (const field of curationTable(text, '\t', headers)) {
     const base = {
       cytoband: field('cytoBand') || null,
-      location: parseLocation(field('Genomic Location')),
+      location: parseLocation(field('Genomic Location'), 'ftp'),
       assertion: {
         source,
         hi: ftpEvidence(field, 'Haploinsufficiency', mondo),

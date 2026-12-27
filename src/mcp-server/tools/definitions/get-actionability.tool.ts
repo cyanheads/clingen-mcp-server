@@ -12,6 +12,7 @@ import { mirrorUnavailable, readView } from '../../../store/mirror-store.js';
 import { actionabilitySources } from '../../../tracks/actionability/actionability.js';
 import { actionabilityAssertions } from '../../../tracks/actionability/assertions.js';
 import { curationSchema } from '../../../tracks/actionability/curation.js';
+import { actionEvidence, readActionEvidence } from '../../../tracks/actionability/evidence.js';
 import {
   geneChoices,
   geneChoicesText,
@@ -23,9 +24,21 @@ import {
 const selectors = z.object({
   gene: optionalText.describe('HGNC symbol or HGNC ID.'),
   condition: optionalText.describe(
-    'MONDO ID in MONDO: or MONDO_ form, six-digit OMIM ID, or words in the condition name. With consensus, text matches the subject’s disease name. To select a whole curation by identity, use curation_id.',
+    'Seven MONDO digits alone, after MONDO with a colon, underscore, dash or space, or in an OBO PURL. Also accepts a six-digit OMIM ID or condition words. With consensus, text matches the subject’s disease name. Use curation_id for a whole curation.',
   ),
   curation_id: optionalText.describe('ClinGen Actionability identifier, such as AC133.'),
+  released_since: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? value.trim() || undefined : value),
+      z.iso.date().optional(),
+    )
+    .describe('Earliest release date for each context, inclusive from midnight UTC (YYYY-MM-DD).'),
+  include_evidence: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Read live evidence narratives, recommendations and references for one curation_id. Defaults to false.',
+    ),
   consensus: optionalText.describe(
     'Pair-level assertion from clingen_list_reference topic actionability_assertions. Ignores case and normalizes whitespace.',
   ),
@@ -42,8 +55,8 @@ const selectors = z.object({
 /** Read full curations with all pair-level consensus assertions and scoring groups. */
 export const getActionability = tool('clingen_get_actionability', {
   description:
-    'Find Adult or Pediatric clinical actionability curations by gene, condition, curation ID or pair-level consensus. Returns consensus for each subject–disease pair and the panel’s intervention scores.',
-  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    'Find Adult or Pediatric clinical actionability curations by gene, condition, curation ID, release date or pair-level consensus. Returns subject–disease consensus, intervention scores and latest evidence search dates. Request live evidence with a curation ID.',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: selectors.extend({
     limit: z
       .number()
@@ -58,6 +71,11 @@ export const getActionability = tool('clingen_get_actionability', {
       .array(
         curationSchema
           .extend({
+            evidence: actionEvidence
+              .optional()
+              .describe(
+                'Live evidence for this curation and working group when requested. Check its status separately from mirror coverage.',
+              ),
             report_url: z
               .string()
               .describe('Human-readable ClinGen report for this curation and working group.'),
@@ -87,7 +105,7 @@ export const getActionability = tool('clingen_get_actionability', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A selector is missing or malformed.',
       recovery:
-        'Supply a gene, condition, AC curation identifier or consensus from clingen_list_reference topic actionability_assertions.',
+        'Supply a gene, condition, released_since, AC curation identifier or consensus from clingen_list_reference topic actionability_assertions. Live evidence requires curation_id.',
     },
     {
       reason: 'invalid_cursor',
@@ -110,11 +128,22 @@ export const getActionability = tool('clingen_get_actionability', {
       recovery: 'Check the mirror directory and run clingen-mcp-server mirror:verify.',
     },
   ],
-  handler(input) {
+  async handler(input, ctx) {
     const { limit: requested, cursor, ...filters } = input;
-    if (filters.condition !== undefined) filters.condition = normalizeMondoAlias(filters.condition);
-    if (!filters.gene && !filters.condition && !filters.curation_id && !filters.consensus)
-      throw validationError('Supply a gene, condition, curation ID or consensus.', {
+    if (filters.include_evidence && !filters.curation_id)
+      throw validationError('Supply curation_id to read evidence one curation at a time.', {
+        reason: 'invalid_filter',
+      });
+    if (filters.condition !== undefined)
+      filters.condition = normalizeMondoAlias(filters.condition, 'actionability');
+    if (
+      !filters.gene &&
+      !filters.condition &&
+      !filters.curation_id &&
+      !filters.consensus &&
+      !filters.released_since
+    )
+      throw validationError('Supply a gene, condition, curation ID, release date or consensus.', {
         reason: 'invalid_filter',
       });
     if (filters.consensus) {
@@ -134,16 +163,15 @@ export const getActionability = tool('clingen_get_actionability', {
     const curationId = filters.curation_id?.toUpperCase();
     const contexts =
       filters.context === 'both' ? (['adult', 'pediatric'] as const) : [filters.context];
-    return readView((view) => {
+    const result = readView((view) => {
       const sourceIds = [...new Set(contexts.flatMap((c) => actionabilitySources(c)))];
       if (!contexts.some((c) => view.ready([`actionability_${c}`])))
         throw mirrorUnavailable(view, 'No requested Actionability summary is available.');
-      const canonicalCondition = filters.condition?.replace(/^mondo:(\d{7})$/i, 'MONDO:$1');
       const page = pageWindow(
         { limit: requested, cursor },
         {
           tool: 'actionability',
-          filters: { ...filters, condition: canonicalCondition },
+          filters,
           generation: view.generation(sourceIds),
           defaultLimit: 10,
           maxLimit: 100,
@@ -157,6 +185,12 @@ export const getActionability = tool('clingen_get_actionability', {
       if (!filters.include_retracted)
         visible.push({ name: 'include_retracted', sql: 'c.withdrawn=0', bindings: [] });
       const selected: Predicate[] = [];
+      if (filters.released_since)
+        selected.push({
+          name: 'released_since',
+          sql: 'c.stamp >= ?',
+          bindings: [Date.parse(filters.released_since)],
+        });
       if (curationId) {
         selected.push({
           name: 'curation_id',
@@ -183,25 +217,11 @@ export const getActionability = tool('clingen_get_actionability', {
       let conditionName = false;
       if (filters.condition) {
         const cond = filters.condition;
-        if (/^MONDO:/i.test(cond) || /^\d{7}$/.test(cond)) {
-          if (!/^(?:MONDO:)?\d{7}$/i.test(cond))
-            throw validationError('Use MONDO: followed by seven digits.', {
-              reason: 'invalid_filter',
-            });
+        if (cond.startsWith('MONDO:') || cond.startsWith('OMIM:')) {
           pairs.push({
             name: 'condition',
-            sql: 'p.mondo=?',
-            bindings: [`MONDO:${cond.replace(/^MONDO:/i, '')}`],
-          });
-        } else if (/^OMIM:/i.test(cond) || /^\d+$/.test(cond)) {
-          if (!/^(?:OMIM:)?\d{6}$/i.test(cond))
-            throw validationError('Use a six-digit OMIM or seven-digit MONDO identifier.', {
-              reason: 'invalid_filter',
-            });
-          pairs.push({
-            name: 'condition',
-            sql: 'p.omim=?',
-            bindings: [`OMIM:${cond.replace(/^OMIM:/i, '')}`],
+            sql: cond.startsWith('MONDO:') ? 'p.mondo=?' : 'p.omim=?',
+            bindings: [cond],
           });
         } else {
           const tokens = ftsTokens(cond);
@@ -319,5 +339,14 @@ export const getActionability = tool('clingen_get_actionability', {
         ...sourceMeta(view, sourceIds),
       };
     });
+    if (!filters.include_evidence || !result.items.length) return result;
+    // The exact curation lookup yields at most one record per working group.
+    const items = await Promise.all(
+      result.items.map(async (item) => ({
+        ...item,
+        evidence: await readActionEvidence(item, ctx.signal),
+      })),
+    );
+    return { ...result, items };
   },
 });

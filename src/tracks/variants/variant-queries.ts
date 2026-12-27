@@ -10,6 +10,7 @@ import {
   type Predicate,
   predicateWhere,
 } from '../curation-query.js';
+import { resolvePanel } from '../panel.js';
 import {
   classificationsSources,
   uuidPattern,
@@ -33,15 +34,41 @@ export interface VariantFilters {
   exclude_retracted: boolean;
   fields: z.infer<typeof variantFields>[];
   gene?: string | undefined;
+  gnomad_id?: string | undefined;
   hgvs?: string | undefined;
   published_since?: string | undefined;
+  rsid?: string | undefined;
   vcep?: string | undefined;
 }
+
+const externalMappings = {
+  rsid: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'All Registry CAids for the rsID. An empty list means the Registry returned no mapping.',
+    ),
+  gnomad_id: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'All Registry CAids for the GRCh38 gnomAD v4 ID. An empty list means the Registry returned no mapping.',
+    ),
+};
 
 export const resolutionSchema = z
   .discriminatedUnion('resolved_via', [
     z
       .object({
+        ...externalMappings,
+        resolved_via: z
+          .literal('allele_registry_ids')
+          .describe('The Registry looked up external identifiers without HGVS.'),
+      })
+      .describe('External identifier lookups.'),
+    z
+      .object({
+        ...externalMappings,
         resolved_via: z
           .literal('mirror_hgvs')
           .describe('Exact HGVS match in the classification snapshot.'),
@@ -49,12 +76,14 @@ export const resolutionSchema = z
       .describe('Exact HGVS match.'),
     z
       .object({
+        ...externalMappings,
         resolved_via: z.literal('allele_registry').describe('Live Allele Registry match.'),
         caid: z.string().describe('Canonical Allele Registry ID used in the search.'),
       })
       .describe('HGVS resolved to a CAid.'),
     z
       .object({
+        ...externalMappings,
         resolved_via: z
           .literal('allele_registry_protein')
           .describe('Live Allele Registry protein match with ClinVar links.'),
@@ -66,14 +95,15 @@ export const resolutionSchema = z
       .describe('HGVS resolved to ClinVar Variation IDs through a protein allele.'),
     z
       .object({
+        ...externalMappings,
         resolved_via: z
           .literal('unresolved')
           .describe('The Allele Registry confirmed the allele is unregistered.'),
       })
       .describe('No registered allele.'),
   ])
-  .describe('Lookup outcome when the search included an HGVS expression.');
-export type HgvsResolution = z.infer<typeof resolutionSchema>;
+  .describe('HGVS outcome and any external identifier mappings used in the search.');
+export type AlleleResolution = z.infer<typeof resolutionSchema>;
 
 function decode<T>(schema: z.ZodType<T>, record: unknown): T {
   return schema.parse(JSON.parse(z.string().parse(record)));
@@ -168,6 +198,20 @@ export function geneVariantCounts(
   return counts;
 }
 
+/** Read one spelling per indexed key. Grouping by the JSON label would decode every classification on each search. */
+export function resolveVariantPanel(view: ReadView, input: string) {
+  const rows = view.db
+    .prepare(
+      "SELECT json_extract(record, '$.vcep') AS name FROM variant_classification GROUP BY panel ORDER BY name",
+    )
+    .all();
+  return resolvePanel(
+    input,
+    'vcep',
+    rows.map((row) => z.string().parse(row.name)),
+  );
+}
+
 /** List observed VCEP names and counts with original spelling. */
 export function variantPanels(view: ReadView): { name: string; count: number }[] {
   return panelRows.parse(
@@ -221,10 +265,15 @@ export function resolveVariantGene(view: ReadView, gene: string | undefined) {
 export function variants(
   view: ReadView,
   filters: VariantFilters,
-  resolution: HgvsResolution | undefined,
+  resolution: AlleleResolution | undefined,
   page: { limit?: number | undefined; cursor?: string | undefined },
+  effectiveHgvs: string | undefined,
 ) {
+  const normalized = effectiveHgvs && effectiveHgvs !== filters.hgvs;
+  if (normalized) filters = { ...filters, hgvs: effectiveHgvs };
   const resolvedGene = resolveVariantGene(view, filters.gene);
+  const panel = filters.vcep ? resolveVariantPanel(view, filters.vcep) : undefined;
+  if (panel?.name) filters = { ...filters, vcep: panel.name.toLowerCase() };
   const window = pageWindow(page, {
     defaultLimit: 25,
     maxLimit: 500,
@@ -235,6 +284,10 @@ export function variants(
   });
   const clauses: Predicate[] = [];
   const notices = [...window.notices];
+  if (normalized)
+    notices.push(
+      `Used ${effectiveHgvs} for hgvs. Any omitted annotations or outer reference were not verified.`,
+    );
   if (filters.gene) {
     clauses.push(
       resolvedGene
@@ -257,7 +310,7 @@ export function variants(
     clauses.push({
       name: 'condition',
       sql: 'uuid IN (SELECT uuid FROM variant_name WHERE variant_name MATCH ?)',
-      bindings: [`condition : (${tokens}) OR title : (${tokens})`],
+      bindings: [tokens],
     });
   }
   for (const [name, column, value] of [
@@ -305,6 +358,15 @@ export function variants(
         bindings: [direction, code],
       });
     }
+  }
+  for (const name of ['rsid', 'gnomad_id'] as const) {
+    const ids = resolution?.[name];
+    if (ids)
+      clauses.push({
+        name,
+        sql: 'caid IN (SELECT value FROM json_each(?))',
+        bindings: [JSON.stringify(ids)],
+      });
   }
   switch (resolution?.resolved_via) {
     case 'mirror_hgvs':
@@ -384,6 +446,16 @@ export function variants(
     };
   });
   if (count === 0) {
+    for (const name of ['rsid', 'gnomad_id'] as const) {
+      const ids = resolution?.[name];
+      if (!ids) continue;
+      if (!ids.length) notices.push(`The Allele Registry returned no mapping for ${name}.`);
+      else if (emptyFilters.includes(name))
+        notices.push(`No mirrored classifications match the CAids returned for ${name}.`);
+      if (name === 'gnomad_id')
+        notices.push('Check that the gnomAD v4 ID uses GRCh38 coordinates.');
+    }
+    if (panel?.notice) notices.push(panel.notice);
     if (emptyFilters.includes('gene'))
       notices.push(
         'The current Evidence Repository snapshot has no classifications for the selected gene.',

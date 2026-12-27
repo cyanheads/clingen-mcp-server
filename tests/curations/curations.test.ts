@@ -532,6 +532,224 @@ describe('gene validity dates without a time zone', () => {
 });
 
 describe('dosage sensitivity', () => {
+  it('uses the primary evaluation date and keeps source assertions distinct', async () => {
+    await populate();
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      dosage.output,
+    );
+    expect(result.items).toMatchObject([
+      {
+        evaluation_date: '2025-01-01',
+        assertions: [{ evaluation_date: '2025-01-02' }, { evaluation_date: '2025-01-01' }],
+        locations: [
+          { chromosome: 'chrX', start: 100, end: 200 },
+          { chromosome: 'chrY', start: 100, end: 200 },
+        ],
+      },
+    ]);
+  });
+
+  it('supplements missing assembly locations without duplicating FTP locations or web regions', async () => {
+    bodies.dosage_web = sourceBodies.dosage_web.replace(
+      '"ALPHA","HGNC:100","",""',
+      '"ALPHA","HGNC:100","chrX:300-400","chrX:95-215"',
+    );
+    bodies.dosage_web = bodies.dosage_web.replace(
+      '"GAMMA","HGNC:300","",""',
+      '"GAMMA","HGNC:300","chr2:8-4"," chrX : 210 - 230 "',
+    );
+    bodies.dosage_web += '\n"extra","ISCA-9","chr1:1-2","chrX:210-230","","","",""';
+    await populate();
+    const query = {
+      mode: 'interval',
+      assembly: 'GRCh38',
+      chromosome: 'X',
+      start: 210,
+      end: 230,
+    } as const;
+    const interval = success(await runToolContract(dosage, query), dosage.output);
+    expect(interval.items).toMatchObject([
+      { gene: 'GAMMA', overlap: [{ bases: 21, extent: 'complete' }] },
+      { isca_id: 'ISCA-1', overlap: [{ bases: 21, extent: 'partial' }] },
+    ]);
+    expect(interval.sources).toContainEqual(
+      expect.objectContaining({
+        id: 'dosage_web',
+        url: 'https://search.clinicalgenome.org/kb/gene-dosage/downloadall',
+      }),
+    );
+    const alpha = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['ALPHA'] }),
+      dosage.output,
+    );
+    expect(alpha.items[0]?.locations).toEqual([
+      { chromosome: 'chrX', start: 100, end: 200 },
+      { chromosome: 'chrY', start: 100, end: 200 },
+    ]);
+    const partial = success(await runToolContract(dosage, { ...query, end: 210 }), dosage.output);
+    expect(partial.items[0]).toMatchObject({ overlap: [{ extent: 'partial', bases: 1 }] });
+    const genes = ['GAMMA'];
+    expect(
+      success(await runToolContract(dosage, { mode: 'gene', genes }), dosage.output).items[0]
+        ?.containing_regions,
+    ).toMatchObject([{ isca_id: 'ISCA-1' }]);
+    expect(success(await runToolContract(lookup, { genes }), lookup.output).items).toMatchObject([
+      { dosage: { containing_regions: [{ isca_id: 'ISCA-1' }] } },
+    ]);
+    expect(
+      success(
+        await runToolContract(dosage, { mode: 'gene', genes, assembly: 'GRCh37' }),
+        dosage.output,
+      ).items[0]?.locations,
+    ).toBeNull();
+  });
+
+  it('searches a single region name or exact ID and keeps unmapped results', async () => {
+    bodies.dosage_region_grch38 = sourceBodies.dosage_region_grch38
+      .replace('Example region', '7q11.23 Williams-Beuren region')
+      .replace('chrX:200-250\t\t', 'tbd\t2024-02-29\t3');
+    await populate();
+    for (const region of [' isca-1 ', '7Q11.23 Williams', 'beuren williams']) {
+      const result = success(
+        await runToolContract(dosage, {
+          mode: 'search',
+          region,
+          hi_code: '3',
+          ts_code: 'Not yet evaluated',
+          evaluated_since: '2024-02-29',
+        }),
+        dosage.output,
+      );
+      expect(result).toMatchObject({
+        coverage_complete: true,
+        total: 1,
+        filters: { assembly: 'GRCh38', evaluated_since: '2024-02-29', ts_code: '-1' },
+        items: [{ isca_id: 'ISCA-1', locations: null }],
+      });
+      expect(result.items[0]).not.toHaveProperty('containing_regions');
+      expect(result.items[0]).not.toHaveProperty('overlap');
+    }
+    for (const region of ['Williams HIP1', 'ISCA-10', 'Will']) {
+      const result = success(
+        await runToolContract(dosage, { mode: 'search', region }),
+        dosage.output,
+      );
+      expect(result.total).toBe(0);
+      expect(result.notices.join(' ')).toContain('search');
+    }
+  });
+
+  it('supports web-only intervals and reports when requested membership is unavailable', async () => {
+    delete bodies.dosage_gene_grch38;
+    delete bodies.dosage_region_grch38;
+    bodies.dosage_web = sourceBodies.dosage_web.replace(
+      '"GAMMA","HGNC:300","",""',
+      '"GAMMA","HGNC:300","","chrX:210-230"',
+    );
+    await refreshMirror();
+    const interval = success(
+      await runToolContract(dosage, {
+        mode: 'interval',
+        assembly: 'GRCh38',
+        chromosome: 'X',
+        start: 210,
+        end: 230,
+      }),
+      dosage.output,
+    );
+    expect(interval).toMatchObject({ coverage_complete: false, items: [{ gene: 'GAMMA' }] });
+    const gene = success(
+      await runToolContract(dosage, { mode: 'gene', genes: ['GAMMA'] }),
+      dosage.output,
+    );
+    expect(gene.items).toMatchObject([{ containing_regions: null }]);
+    const search = success(
+      await runToolContract(dosage, { mode: 'search', hi_code: '40' }),
+      dosage.output,
+    );
+    expect(search).toMatchObject({ coverage_complete: false, items: [{ gene: 'GAMMA' }] });
+    expect(search.notices.join(' ')).toContain('partial');
+    failure(
+      await runToolContract(dosage, { mode: 'search', region: 'ISCA-1' }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'mirror_unavailable',
+      'clingen_list_reference',
+    );
+  });
+
+  it('combines search scores on one assertion and compares primary dates in UTC', async () => {
+    bodies.dosage_web = sourceBodies.dosage_web.replace('2025-01-03', '2025-01-02T23:30:00-04:00');
+    await populate();
+    const search = async (filters: Record<string, unknown>) =>
+      success(await runToolContract(dosage, { mode: 'search', ...filters }), dosage.output);
+    expect((await search({ hi_code: '3', ts_code: '40' })).total).toBe(0);
+    expect((await search({ hi_code: '3', ts_code: '0' })).items).toMatchObject([
+      { gene: 'OLDALPHA' },
+    ]);
+    expect((await search({ evaluated_since: '2025-01-03' })).items).toMatchObject([
+      { gene: 'GAMMA', evaluation_date: '2025-01-02T23:30:00-04:00' },
+    ]);
+    expect((await search({ evaluated_since: '2025-01-02' })).total).toBe(1);
+    expect((await search({ evaluated_since: '2025-01-01' })).total).toBe(2);
+    expect((await search({ evaluated_since: '9999-12-31' })).total).toBe(0);
+    const first = await search({ ts_code: '-1', limit: 1 });
+    expect(first).toMatchObject({
+      total: 2,
+      has_more: true,
+      items: [{ gene: 'BETA', locations: null }],
+    });
+    const cursor = z.string().parse(first.next_cursor);
+    const last = await search({ ts_code: 'Not yet evaluated', cursor, limit: 501 });
+    expect(last).toMatchObject({
+      total: 2,
+      limit: 500,
+      has_more: false,
+      next_cursor: null,
+      items: [{ isca_id: 'ISCA-1' }],
+    });
+    expect(last.notices.join(' ')).toContain('500');
+    for (const changed of [{ region: 'Example' }, { evaluated_since: '2025-01-01' }])
+      failure(
+        await runToolContract(dosage, { mode: 'search', ts_code: '-1', cursor, ...changed }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_cursor',
+        'Repeat',
+      );
+  });
+
+  it('rejects missing or incompatible search selectors and redirects ISCA misses in mixed gene batches', async () => {
+    await populate();
+    for (const input of [
+      { mode: 'search', region: '  ' },
+      { mode: 'search', region: '...' },
+      { mode: 'search', hi_code: '3', genes: ['GAMMA'] },
+      { mode: 'search', region: 'Example', start: 2 },
+      { mode: 'gene', genes: ['ALPHA'], region: 'Example' },
+      { mode: 'interval', evaluated_since: '2020-02-01' },
+    ] satisfies z.input<typeof dosage.input>[])
+      failure(
+        await runToolContract(dosage, input),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_filter',
+        'clingen_list_reference',
+      );
+    for (const evaluated_since of ['2025-02-29', '2024-02-01T00:00:00Z']) {
+      const invalid = await runToolContract(dosage, { mode: 'search', evaluated_since });
+      expect(invalid.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(textContent(invalid)).toContain('evaluated_since');
+    }
+    const result = success(
+      await runToolContract(dosage, { mode: 'gene', genes: [' isca-1 ', '7q11.23', 'GAMMA'] }),
+      dosage.output,
+    );
+    expect(result.items).toMatchObject([{ gene: 'GAMMA' }]);
+    expect(result.notices.join(' ')).toContain('7q11.23');
+    expect(result.notices.join(' ')).toContain('mode "search"');
+  });
+
   it('reports each containing region on the selected assembly once without changing gene scores', async () => {
     const regionRow = z.string().parse(sourceBodies.dosage_region_grch38.split('\n').at(-1));
     bodies.dosage_region_grch38 = [
@@ -624,7 +842,7 @@ describe('dosage sensitivity', () => {
       beta.replace('tbd\t\t', 'tbd\t\t2'),
     );
     bodies.dosage_web +=
-      '\n"BETA","HGNC:200","No Evidence for Haploinsufficiency","Sufficient Evidence for Triplosensitivity","","2025-01-04"';
+      '\n"BETA","HGNC:200","","","No Evidence for Haploinsufficiency","Sufficient Evidence for Triplosensitivity","","2025-01-04"';
     await populate();
     const interval = {
       mode: 'interval',

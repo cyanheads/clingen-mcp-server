@@ -211,6 +211,346 @@ function expectError(
   expect(onlyText(result)).toContain(recovery);
 }
 
+it('preserves exact annotated HGVS over the broader standalone match', async () => {
+  const title = 'NM_012345.2(NEWGENE):c.12A>G (p.Lys4Arg)';
+  classifications = classifications.replace(alternateHgvs, title);
+  await seed();
+  expect(await searchResult({ hgvs: title })).toMatchObject({ total: 1, items: [{ uuid: first }] });
+  expect(await searchResult({ hgvs: exactHgvs })).toMatchObject({ total: 3 });
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('searches condition names independently of gene and protein tokens in titles', async () => {
+  classifications = classifications.replace(
+    'Transcript allele',
+    'NM_012345.2(NEWGENE):c.12A>G (p.Lys4Arg) cardiac',
+  );
+  await seed();
+  for (const condition of ['NEWGENE', 'Lys4Arg']) {
+    expect(await searchResult({ condition, gene: 'NEWGENE' })).toMatchObject({
+      total: 0,
+      empty_filters: ['condition'],
+      notices: expect.arrayContaining(['Filters with no matches: condition.']),
+    });
+  }
+  const page = await searchResult({ condition: 'cardiac', limit: 1 });
+  expect(page.total).toBe(3);
+  expect(
+    await searchResult({ condition: 'cardiac', cursor: requireCursor(page.next_cursor) }),
+  ).toMatchObject({ items: [{ uuid: second }, { uuid: third }] });
+});
+
+it('normalizes ClinVar labels only after a trimmed exact miss', async () => {
+  const title = 'NM_012345.2(NEWGENE):c.12A>G (p.Lys4Arg)';
+  classifications = classifications.replace(alternateHgvs, title);
+  await seed();
+  expect(await searchResult({ hgvs: ` ${title}\n` })).toMatchObject({
+    total: 1,
+    filters: { hgvs: title },
+  });
+  for (const hgvs of [
+    ' nm_012345.2:c.12A>G\n',
+    'NM_012345.2(NEWGENE):c.12A>G',
+    'NM_012345.2:c.12A>G(p.Lys4Arg)',
+    'NC_000012.12(NM_012345.2):c.12A>G',
+  ]) {
+    expect(await searchResult({ hgvs })).toMatchObject({
+      total: 3,
+      filters: { hgvs: exactHgvs },
+      resolution: { resolved_via: 'mirror_hgvs' },
+    });
+  }
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('intersects multiple Registry mappings with exact HGVS and explicit selectors', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async (input) => {
+    const url = new URL(String(input));
+    const ids =
+      url.searchParams.get('dbSNP.rs') === '5030858'
+        ? ['CA999', 'CA123', 'CA123']
+        : url.searchParams.get('gnomAD_4.id') === '12-102840493-G-A'
+          ? ['CA123']
+          : [];
+    return Response.json(ids.map((id) => ({ '@id': `http://reg.genome.network/allele/${id}` })));
+  });
+  const pending = runToolContract(search, {
+    rsid: ' RS5030858 ',
+    gnomad_id: 'chr12-102840493-g-a',
+    hgvs: exactHgvs,
+    caid: 'ca123',
+    gene: 'altgene',
+  });
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.structuredContent).toMatchObject({
+    total: 3,
+    resolution: { resolved_via: 'mirror_hgvs', rsid: ['CA123', 'CA999'], gnomad_id: ['CA123'] },
+  });
+  expect(JSON.parse(onlyText(result))).toEqual(result.structuredContent);
+  expect(live).toHaveBeenCalledTimes(2);
+});
+
+it('validates every selector before a Registry lookup', async () => {
+  await seed();
+  for (const invalid of [
+    { rsid: 'rs0' },
+    { rsid: 'rs4294967296' },
+    { rsid: 'rs123 note' },
+    { rsid: '123' },
+    { gnomad_id: '12-0-G-A' },
+    { gnomad_id: 'chrMT-16569-AC-A' },
+    { gnomad_id: '23-100-G-A' },
+    { gnomad_id: '12-1-A-a' },
+    { gnomad_id: '12-1-A-G note' },
+    { gnomad_id: '12-1-A-Z' },
+    { hgvs: 'c.12A>G' },
+    { hgvs: 'p.Lys4Arg' },
+    { hgvs: 'NM_012345.2(extra text):c.12A>G' },
+    { hgvs: `${exactHgvs} (p.Lys4Arg) extra` },
+    { hgvs: `${exactHgvs} (p.unfinished)` },
+    { hgvs: `${exactHgvs} (p.Lys4Arg` },
+    { hgvs: `${exactHgvs} (p.Lys4Arg) (p.Ala1Gly)` },
+  ]) {
+    expectError(
+      await runToolContract(search, { rsid: 'rs1', hgvs: registryHgvs, ...invalid }),
+      JsonRpcErrorCode.ValidationError,
+      'invalid_filter',
+      'accepted selector forms',
+    );
+  }
+  expect(live).not.toHaveBeenCalled();
+});
+
+it('sends only the standalone edit after a normalized miss, preserving reference context', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async () => Response.json({ '@id': '_:CA' }));
+  for (const [hgvs, expected] of [
+    ['nm_012345.1(NEWGENE):c.12-2A>G (p.(Lys4Arg))', registryHgvs],
+    ['lrg_199T1:c.12A>G', 'LRG_199t1:c.12A>G'],
+    ['lrg_199P1:p.(Arg408Trp)', 'LRG_199p1:p.(Arg408Trp)'],
+    ['p04637-2:p.(Arg175His)', 'P04637-2:p.(Arg175His)'],
+    ['NC_000012.12(NM_000277.3):g.123A>G', 'NC_000012.12(NM_000277.3):g.123A>G'],
+    ['NC_000012.12(NM_000277.3):c.1222C>T', 'NM_000277.3:c.1222C>T'],
+    ['NM_001754.5(RUNX1):c.1092CGGCAT[1] (p.364IG[1])', 'NM_001754.5:c.1092CGGCAT[1]'],
+  ] as const) {
+    const pending = searchResult({ hgvs });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(result.filters.hgvs).toBe(expected);
+    if (hgvs !== expected) expect(result.notices.join(' ')).toContain(expected);
+    expect(new URL(String(live.mock.lastCall?.[0])).searchParams.get('hgvs')).toBe(expected);
+  }
+});
+
+function idsReply(...ids: string[]) {
+  return Response.json(ids.map((id) => ({ '@id': `https://reg.genome.network/allele/${id}` })));
+}
+
+it('walks all Registry pages and invalidates continuations when a mapping changes', async () => {
+  await seed();
+  useLiveClock();
+  const skips: number[] = [];
+  let changed = false;
+  live.mockImplementation(async (input) => {
+    const params = new URL(String(input)).searchParams;
+    expect(params.get('dbSNP.rs')).toBe('334');
+    const limit = Number(params.get('limit'));
+    const skip = Number(params.get('skip'));
+    skips.push(skip);
+    if (skip === 2 * limit) return idsReply('CA123', changed ? 'CA988' : 'CA989', 'CA123');
+    return idsReply(...Array.from({ length: limit }, (_, i) => `CA${1000 + i + skip}`));
+  });
+  const pending = searchResult({ rsid: 'rs334', limit: 1 });
+  await vi.runAllTimersAsync();
+  const page = await pending;
+  expect(skips).toEqual([0, 100, 200]);
+  expect(page).toMatchObject({
+    total: 3,
+    items: [{ uuid: first }],
+    resolution: { resolved_via: 'allele_registry_ids' },
+  });
+  expect(page.resolution?.rsid).toHaveLength(202);
+  const continuation = { rsid: 'RS00334', cursor: requireCursor(page.next_cursor) };
+  const next = searchResult(continuation);
+  await vi.runAllTimersAsync();
+  expect((await next).items.map((row) => row.uuid)).toEqual([second, third]);
+  changed = true;
+  const invalid = runToolContract(search, continuation);
+  await vi.runAllTimersAsync();
+  expectError(
+    await invalid,
+    JsonRpcErrorCode.ValidationError,
+    'invalid_cursor',
+    'without a cursor',
+  );
+});
+
+it('distinguishes absent mappings, missing mirrored classifications and incompatible filters', async () => {
+  classifications = classifications.replace('CA123', 'CA456');
+  await seed();
+  useLiveClock();
+  live
+    .mockResolvedValueOnce(idsReply())
+    .mockResolvedValueOnce(idsReply('CA999'))
+    .mockResolvedValueOnce(idsReply('CA456'));
+  const absent = searchResult({ gnomad_id: ' chrM-73-A-AG ' });
+  await vi.runAllTimersAsync();
+  expect(await absent).toMatchObject({
+    total: 0,
+    filters: { gnomad_id: 'MT-73-A-AG' },
+    resolution: { gnomad_id: [] },
+    empty_filters: ['gnomad_id'],
+    notices: expect.arrayContaining([
+      expect.stringContaining('GRCh38'),
+      expect.stringContaining('no mapping'),
+    ]),
+  });
+  const missing = searchResult({ gnomad_id: 'X-123-AC-A' });
+  await vi.runAllTimersAsync();
+  expect(await missing).toMatchObject({
+    total: 0,
+    resolution: { gnomad_id: ['CA999'] },
+    empty_filters: ['gnomad_id'],
+    notices: expect.arrayContaining([expect.stringContaining('No mirrored classifications')]),
+  });
+  const intersection = searchResult({ caid: 'CA123', rsid: 'rs334' });
+  await vi.runAllTimersAsync();
+  expect(await intersection).toMatchObject({
+    total: 0,
+    empty_filters: [],
+    notices: expect.arrayContaining(['The selected filters have no matches in combination.']),
+  });
+});
+
+it('intersects protein links with Registry identifiers and preserves linked evidence notices', async () => {
+  await seed();
+  useLiveClock();
+  live.mockImplementation(async (input) =>
+    new URL(String(input)).pathname === '/allele'
+      ? Response.json({
+          '@id': 'http://reg.genome.network/allele/PA254256',
+          externalRecords: { ClinVarVariations: [{ variationId: 12345 }] },
+        })
+      : idsReply('CA123'),
+  );
+  const query = searchResult({
+    rsid: 'rs334',
+    gnomad_id: '12-102840493-G-A',
+    hgvs: 'NP_000305.3:p.Glu256Ter',
+    classification: 'LP',
+  });
+  await vi.runAllTimersAsync();
+  expect(await query).toMatchObject({
+    total: 1,
+    items: [{ uuid: second }],
+    resolution: {
+      resolved_via: 'allele_registry_protein',
+      clinvar_variation_ids: ['12345'],
+      rsid: ['CA123'],
+      gnomad_id: ['CA123'],
+    },
+    notices: expect.arrayContaining([expect.stringContaining('linked by ClinVar')]),
+  });
+});
+
+it('rejects typed gnomAD errors and fails closed on malformed or partial Registry responses', async () => {
+  await seed();
+  useLiveClock();
+  const query = { gnomad_id: '12-102840493-C-T' };
+  live.mockResolvedValueOnce(
+    Response.json({ errorType: 'IncorrectReferenceAllele', message: 'Wrong reference' }),
+  );
+  const pending = runToolContract(search, query);
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expectError(result, JsonRpcErrorCode.ValidationError, 'invalid_filter', 'GRCh38');
+  expect(onlyText(result)).toContain('IncorrectReferenceAllele');
+  for (const response of [
+    Response.json({ errorType: 'InternalServerError', message: 'Unavailable' }),
+    Response.json({ errorType: 'IncorrectReferenceAllele' }),
+    idsReply('CA123', 'PA123'),
+    Response.json([{ '@id': 'http://reg.genome.network/allele/CA123' }, {}]),
+    new Response(null, { status: 404 }),
+  ]) {
+    live.mockResolvedValueOnce(response);
+    const failed = runToolContract(search, query);
+    await vi.runAllTimersAsync();
+    expectError(
+      await failed,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'allele_resolution_unavailable',
+      'ClinVar Variation ID',
+    );
+  }
+});
+
+it('discards incomplete mappings on a late page failure and bounds the whole page walk', async () => {
+  await seed();
+  useLiveClock();
+  const full = () => idsReply(...Array.from({ length: 100 }, (_, i) => `CA${100 + i}`));
+  live.mockResolvedValueOnce(full()).mockResolvedValueOnce(new Response(null, { status: 404 }));
+  const failed = runToolContract(search, { rsid: 'rs334' });
+  await vi.runAllTimersAsync();
+  expectError(
+    await failed,
+    JsonRpcErrorCode.ServiceUnavailable,
+    'allele_resolution_unavailable',
+    'ClinVar Variation ID',
+  );
+  expect(live).toHaveBeenCalledTimes(2);
+  live.mockImplementation(async (_, init) => {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 12_000);
+      const signal = init?.signal;
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+    return full();
+  });
+  const timeout = runToolContract(search, { rsid: 'rs334' });
+  await vi.advanceTimersByTimeAsync(46_000);
+  expectError(
+    await timeout,
+    JsonRpcErrorCode.ServiceUnavailable,
+    'allele_resolution_unavailable',
+    'ClinVar Variation ID',
+  );
+  expect(live).toHaveBeenCalledTimes(6);
+});
+
+it('cancels an external mapping in progress without using a partial result', async () => {
+  await seed();
+  useLiveClock();
+  const caller = new AbortController();
+  live.mockImplementationOnce(async (_, init) => {
+    caller.abort(new Error('Stop mapping'));
+    init?.signal?.throwIfAborted();
+    throw new Error('Missing abort signal');
+  });
+  const pending = runToolContract(
+    search,
+    { rsid: 'rs334' },
+    { context: { signal: caller.signal } },
+  );
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  expect(onlyText(result)).toContain('Stop mapping');
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
 it('projects selected TSV fields while preserving complete headers and HGNC evidence', async () => {
   await seed();
   const result = await searchResult({

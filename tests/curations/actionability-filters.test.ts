@@ -4,8 +4,9 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { getActionability } from '@/mcp-server/tools/definitions/get-actionability.tool.js';
 import { sourceUrls } from '@/store/download-source.js';
@@ -36,6 +37,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
   closeStore();
   await rm(directory, { recursive: true, force: true });
 });
@@ -48,6 +51,183 @@ async function search(input: Record<string, unknown>) {
   expect(JSON.parse(block.text)).toEqual(result.structuredContent);
   return getActionability.output.parse(result.structuredContent);
 }
+
+const report = {
+  '@id': 'https://actionability.clinicalgenome.org/ac/Adult/api/sepio/doc/AC10',
+  id: 'CG-AC:AC10',
+  type: 'ClinicalActionabilityReport',
+  clinicalActionabilityProfile: { releaseNum: '2', releaseDate: 'Wed, 01 Jan 2025 00:00:00 -0000' },
+};
+
+it('keeps ordinary AC lookups entirely local', async () => {
+  const request = vi.fn();
+  vi.stubGlobal('fetch', request);
+  const result = await search({ curation_id: 'AC10' });
+  expect(result.items[0]).toMatchObject({
+    context_iri: report['@id'],
+    release: '2',
+    release_date: '2025-01-01',
+  });
+  expect(result.items[0]).not.toHaveProperty('evidence');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('applies the release cutoff to counts, tied pages, and retraction diagnostics', async () => {
+  const first = await search({ released_since: '2025-01-01', limit: 1 });
+  expect(first).toMatchObject({
+    total: 3,
+    complete: false,
+    items: [{ curation_id: 'AC10', latest_search_date: '2019-03-11' }],
+    filters: { released_since: '2025-01-01' },
+  });
+  const cursor = z.string().parse(first.next_cursor);
+  expect((await search({ released_since: '2025-01-01', cursor })).items).toMatchObject([
+    { curation_id: 'AC12', latest_search_date: null },
+    { curation_id: 'AC13', latest_search_date: null },
+  ]);
+  const mismatch = await runToolContract(getActionability, {
+    released_since: '2024-12-31',
+    cursor,
+  });
+  expect(mismatch.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_cursor' } },
+  });
+  const excluded = await search({ curation_id: 'AC11', released_since: '2025-01-02' });
+  expect(excluded.notices.join(' ')).toContain('released_since');
+  expect(excluded.notices.join(' ')).not.toContain('was retracted');
+  expect((await search({ curation_id: 'AC10', released_since: '  ' })).total).toBe(1);
+  for (const released_since of ['2025-02-29', '2025-01-01T00:00:00Z']) {
+    const bad = await runToolContract(getActionability, { released_since });
+    expect(bad.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(JSON.stringify(bad.content)).toContain('released_since');
+  }
+});
+
+it('fetches only matching contexts and keeps full narratives, recommendations and shared citations', async () => {
+  const statement = { evidenceDomainTag: 'History', publication: ['CG-AC:RF1'] };
+  const request = vi.fn(async () =>
+    Response.json({
+      ...report,
+      evidenceStatements: {
+        evidenceNarratives: [{ ...statement, narrative: 'Line 1\nLine 2' }],
+        tieredEvidenceNarratives: [
+          { evidenceDomainTag: 'Risk', evidenceSourceTier: 'Not provided', narrative: 'Tiered' },
+        ],
+        tieredRecommendations: [
+          { ...statement, evidenceSourceTier: '1', recommendation: 'Guideline' },
+        ],
+      },
+      references: [
+        { id: 'CG-AC:RF1', citation: 'Reference', xdbref: ['GeneReview:ABC', 'PMID:123'] },
+      ],
+    }),
+  );
+  vi.stubGlobal('fetch', request);
+  const invalid = await runToolContract(getActionability, {
+    gene: 'ALPHA',
+    include_evidence: true,
+  });
+  expect(invalid.structuredContent).toMatchObject({
+    error: { data: { reason: 'invalid_filter' } },
+  });
+  expect(JSON.stringify(invalid.content)).toContain('curation_id');
+  const filters = {
+    include_evidence: true,
+    curation_id: 'ac10',
+    released_since: '2025-01-01',
+    consensus: 'Strong Actionability',
+  };
+  expect((await search({ ...filters, gene: 'BETA' })).total).toBe(0);
+  expect(request).not.toHaveBeenCalled();
+  const result = await search({ ...filters, gene: 'ALPHA' });
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledWith(
+    new URL(report['@id']),
+    expect.objectContaining({ redirect: 'error' }),
+  );
+  expect(result.items[0]).toMatchObject({
+    curation_id: 'AC10',
+    evidence: {
+      status: 'available',
+      narratives: [
+        { domain: 'History', tier: null, text: 'Line 1\nLine 2', reference_ids: ['CG-AC:RF1'] },
+        { domain: 'Risk', tier: 'Not provided', text: 'Tiered', reference_ids: [] },
+      ],
+      recommendations: [{ tier: '1', recommendation: 'Guideline', reference_ids: ['CG-AC:RF1'] }],
+      references: [{ id: 'CG-AC:RF1', citation: 'Reference', pmid: 'PMID:123', url: null }],
+    },
+  });
+});
+
+it.each([
+  [report, 'none_published', undefined],
+  [{ ...report, id: 'CG-AC:AC11' }, 'unavailable', 'identity_mismatch'],
+  [
+    {
+      ...report,
+      clinicalActionabilityProfile: { ...report.clinicalActionabilityProfile, releaseNum: '3' },
+    },
+    'unavailable',
+    'release_mismatch',
+  ],
+  [
+    { ...report, evidenceStatements: { evidenceNarratives: [{}] } },
+    'unavailable',
+    'invalid_response',
+  ],
+  [null, 'unavailable', 'not_found'],
+] as const)(
+  'preserves the mirrored curation when evidence is absent or unverified (%s)',
+  async (body, status, reason) => {
+    vi.stubGlobal('fetch', async () =>
+      body ? Response.json(body) : new Response(null, { status: 404 }),
+    );
+    const item = (await search({ curation_id: 'AC10', include_evidence: true })).items[0];
+    expect(item).toMatchObject({
+      curation_id: 'AC10',
+      release: '2',
+      evidence: { status, ...(reason && { reason }) },
+    });
+  },
+);
+
+it('keeps caller cancellation distinct from an evidence timeout', async () => {
+  vi.useFakeTimers();
+  const caller = new AbortController();
+  vi.stubGlobal('fetch', async (_url: URL, init: RequestInit) => {
+    caller.abort();
+    init.signal?.throwIfAborted();
+    throw new Error('Missing cancellation signal');
+  });
+  const pending = runToolContract(
+    getActionability,
+    { curation_id: 'AC10', include_evidence: true },
+    { context: { signal: caller.signal } },
+  );
+  await vi.runAllTimersAsync();
+  expect((await pending).structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+});
+
+it('returns the mirrored release if the evidence read times out', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal(
+    'fetch',
+    async (_url: URL, init: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init.signal;
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+  );
+  const pending = search({ curation_id: 'AC10', include_evidence: true });
+  await vi.runAllTimersAsync();
+  expect((await pending).items).toMatchObject([
+    { release: '2', evidence: { status: 'unavailable', reason: 'timeout' } },
+  ]);
+});
 
 it('names individually empty Actionability selectors in the available scope', async () => {
   const result = await search({ gene: 'ALPHA', curation_id: 'AC11', condition: 'MONDO:9999999' });

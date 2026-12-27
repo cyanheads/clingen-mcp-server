@@ -20,9 +20,11 @@ import {
   paginationInput,
   paginationOutput,
 } from '../../../tracks/curation-query.js';
+import { resolvePanel } from '../../../tracks/panel.js';
 import {
   validityClassifications,
   validityMoi,
+  validityPanels,
   validityRow,
 } from '../../../tracks/validity/validity.js';
 
@@ -35,9 +37,11 @@ const selectors = {
     .array(z.string())
     .min(1)
     .optional()
-    .describe('HGNC symbols or IDs. A row may match any listed gene.'),
+    .describe(
+      'HGNC symbols or IDs. A row may match any listed gene. Malformed entries are identified and skipped when a usable entry remains.',
+    ),
   disease: optionalText.describe(
-    'MONDO ID in MONDO: or MONDO_ form, or literal disease-name tokens.',
+    'Disease name words or seven MONDO digits, alone, after MONDO followed by a colon, underscore, dash or space, or in an OBO PURL.',
   ),
   classification: optionalText.describe(
     'Classification: Definitive, Strong, Moderate, Limited, Disputed, Refuted, or No Known Disease Relationship.',
@@ -46,7 +50,7 @@ const selectors = {
     'Mode of inheritance code or label from clingen_list_reference topic moi.',
   ),
   gcep: optionalText.describe(
-    'Exact Gene Curation Expert Panel name from clingen_list_reference with topic gceps. Case-insensitive.',
+    'Full or short panel name from clingen_list_reference topic gceps. The GCEP or Gene Curation Expert Panel suffix is optional.',
   ),
   classified_since: z.iso
     .date()
@@ -120,13 +124,18 @@ export const getGeneValidityTool = tool(name, {
     return readView((view) => {
       const genes = input.genes ? geneSelectors(view, input.genes) : undefined;
       const sources = genes ? (['validity', 'hgnc'] as const) : (['validity'] as const);
-      const disease = normalizeMondoAlias(input.disease)
-        ?.toLowerCase()
-        .replace(/^mondo:/, 'MONDO:');
+      const disease = normalizeMondoAlias(input.disease, 'disease');
       const classification = input.classification?.toLowerCase();
       const moiInput = input.moi?.toUpperCase();
       const moi = moiInput && (moiLabels.get(moiInput) ?? moiInput);
-      const gcep = input.gcep?.toLowerCase();
+      const panel = input.gcep
+        ? resolvePanel(
+            input.gcep,
+            'gcep',
+            validityPanels(view.db).map(({ name }) => name),
+          )
+        : undefined;
+      const gcep = (panel?.name ?? input.gcep)?.toLowerCase();
       const { classified_since } = input;
       const filters = { genes: genes?.genes, disease, classification, moi, gcep, classified_since };
       const predicates: Predicate[] = [];
@@ -143,8 +152,6 @@ export const getGeneValidityTool = tool(name, {
       }
       if (disease) {
         if (disease.startsWith('MONDO:')) {
-          if (!/^MONDO:\d{7}$/.test(disease))
-            throw validationError('Provide a seven-digit MONDO ID.', { reason: 'invalid_filter' });
           predicates.push({ name: 'disease', sql: 'mondo_id = ?', bindings: [disease] });
         } else {
           predicates.push({
@@ -224,6 +231,7 @@ export const getGeneValidityTool = tool(name, {
         : undefined;
       const notices = [
         ...page.notices,
+        ...(panel?.notice ? [panel.notice] : []),
         ...(diagnostics?.notices ?? []),
         ...anomalyNotices,
         'Scores and evidence are on the linked assertion report.',

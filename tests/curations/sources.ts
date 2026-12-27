@@ -201,7 +201,7 @@ function curation(label: 'Adult' | 'Pediatric', docId: string, disease: string, 
     curationType: docId === 'AC12' ? 'Variant-Condition' : 'Gene-Condition',
     context: {
       [label]: {
-        '@id': `${iri}/${label}`,
+        '@id': `https://actionability.clinicalgenome.org/ac/${label}/api/sepio/doc/${docId}`,
         release: { number: '2', date: '2025-01-01' },
         status: { overall: 'Released', stg1: 'Passed' },
         ...fields,
@@ -280,11 +280,22 @@ export const sourceBodies = {
   dosage_region_grch38: dosageTsv('GRCh38', 'region', [
     ['ISCA-1', 'Example region', '', 'chrX:200-250', '', ...regionScores],
   ]),
-  dosage_web: webCsv('ClinGen Dosage Sensitivity Curations', [
-    ['GENE SYMBOL', 'HGNC ID', 'HAPLOINSUFFICIENCY', 'TRIPLOSENSITIVITY', 'ONLINE REPORT', 'DATE'],
+  dosage_web: webCsv('CLINGEN DOSAGE SENSITIVITY CURATIONS (FULL)', [
+    [
+      'GENE/REGION',
+      'HGNC/ISCA',
+      'GRCh37',
+      'GRCh38',
+      'HAPLOINSUFFICIENCY',
+      'TRIPLOSENSITIVITY',
+      'ONLINE REPORT',
+      'DATE',
+    ],
     [
       'ALPHA',
       'HGNC:100',
+      '',
+      '',
       'Sufficient Evidence for Haploinsufficiency',
       'No Evidence for Triplosensitivity',
       `${report}/gene-dosage/HGNC:100`,
@@ -293,6 +304,8 @@ export const sourceBodies = {
     [
       'GAMMA',
       'HGNC:300',
+      '',
+      '',
       'Dosage Sensitivity Unlikely for Haploinsufficiency',
       '',
       '',
@@ -301,7 +314,11 @@ export const sourceBodies = {
   ]),
   mondo_titles: 'MONDO:0000001\tAlpha disorder\n',
   actionability_adult: JSON.stringify([
-    curation('Adult', 'AC10', 'Combined disorder review', { genes, outcomes }),
+    curation('Adult', 'AC10', 'Combined disorder review', {
+      genes,
+      outcomes,
+      searchDates: ['2014-07-11', '2019-03-11', '2017-01-01'],
+    }),
     curation('Adult', 'AC11', 'Alpha withdrawal', {
       genes: [genes[0]],
       status: { overall: 'Retracted' },

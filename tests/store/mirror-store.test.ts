@@ -202,7 +202,7 @@ describe('ClinGen mirror', () => {
       );
     }
     expect(fetchSource).not.toHaveBeenCalled();
-    expect(verifyMirror()).toMatchObject({ schema_version: 2, integrity: 'ok' });
+    expect(verifyMirror()).toMatchObject({ schema_version: 3, integrity: 'ok' });
   });
 
   it.each([{ topic: 'panels' }, { topic: 'sources', unexpected: true }])(
@@ -479,10 +479,12 @@ describe('ClinGen mirror', () => {
     }
   });
 
-  it('resets an older schema v1 mirror to an empty v2 database on open and rebuilds cleanly', async () => {
-    const legacy = openSqlite(join(directory, 'mirror.sqlite'));
-    try {
-      legacy.exec(`
+  it.each([1, 2])(
+    'resets a v%i mirror to an empty v3 database and rebuilds cleanly',
+    async (previousVersion) => {
+      const legacy = openSqlite(join(directory, 'mirror.sqlite'));
+      try {
+        legacy.exec(`
         CREATE TABLE mirror_sources(id TEXT PRIMARY KEY, generation INTEGER) STRICT;
         INSERT INTO mirror_sources VALUES ('validity', 1);
         CREATE TABLE hgnc_genes(id TEXT PRIMARY KEY, symbol TEXT NOT NULL) STRICT;
@@ -493,22 +495,26 @@ describe('ClinGen mirror', () => {
         INSERT INTO validity_assertion VALUES ('CGGV:assertion_old', 'MONDO:0000001');
         CREATE VIRTUAL TABLE validity_disease USING fts5(disease);
         INSERT INTO validity_disease(rowid, disease) VALUES (1, 'Legacy disease');
-        PRAGMA user_version = 1;
+        PRAGMA user_version = ${previousVersion};
       `);
-    } finally {
-      legacy.close();
-    }
-    expect(verifyMirror()).toMatchObject({ schema_version: 1, integrity: 'failed' });
+      } finally {
+        legacy.close();
+      }
+      expect(verifyMirror()).toMatchObject({
+        schema_version: previousVersion,
+        integrity: 'failed',
+      });
 
-    const cold = await referenceData('sources');
-    expect(cold.sources.every((source) => source.generation === null)).toBe(true);
-    expect(verifyMirror()).toMatchObject({ schema_version: 2, integrity: 'ok' });
+      const cold = await referenceData('sources');
+      expect(cold.sources.every((source) => source.generation === null)).toBe(true);
+      expect(verifyMirror()).toMatchObject({ schema_version: 3, integrity: 'ok' });
 
-    const rebuilt = await refreshMirror();
-    expect(rebuilt.status).toBe('complete');
-    expect(rebuilt.updated.sort()).toEqual(['hgnc', 'mondo_titles', 'validity']);
-    expect(verifyMirror()).toMatchObject({ schema_version: 2, integrity: 'ok' });
-  });
+      const rebuilt = await refreshMirror();
+      expect(rebuilt.status).toBe('complete');
+      expect(rebuilt.updated.sort()).toEqual(['hgnc', 'mondo_titles', 'validity']);
+      expect(verifyMirror()).toMatchObject({ schema_version: 3, integrity: 'ok' });
+    },
+  );
 
   it('rejects a mirror database created by a newer schema version', async () => {
     const newer = openSqlite(join(directory, 'mirror.sqlite'));

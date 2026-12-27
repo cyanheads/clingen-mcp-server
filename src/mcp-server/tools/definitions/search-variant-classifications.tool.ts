@@ -9,8 +9,9 @@ import {
   classificationsSources,
   variantHeaderSchema,
 } from '../../../tracks/variants/classifications.js';
-import { isRegistryHgvs } from '../../../tracks/variants/hgvs.js';
-import { resolveHgvs } from '../../../tracks/variants/live-evidence.js';
+import { hgvsCandidates, isRegistryHgvs } from '../../../tracks/variants/hgvs.js';
+import { resolveAlleles } from '../../../tracks/variants/live-evidence.js';
+import { normalizeGnomad, normalizeRsid } from '../../../tracks/variants/registry-ids.js';
 import {
   hasHgvs,
   resolutionSchema,
@@ -42,11 +43,17 @@ const filterShape = {
     'ClinVar Variation ID as digits or an unversioned VCV accession with nine digits, such as VCV000142423.',
   ),
   caid: optionalText.describe('Canonical Allele Registry ID, such as CA229778.'),
-  hgvs: text.describe(
-    'An exact accession-qualified HGVS expression, with its reference version where applicable. On a mirror miss, a standalone expression is sent as the hgvs parameter to the ClinGen Allele Registry.',
+  rsid: optionalText.describe(
+    'dbSNP rsID, such as rs5030858. Sends the digits to the ClinGen Allele Registry and matches any returned CAid.',
+  ),
+  gnomad_id: optionalText.describe(
+    'GRCh38 gnomAD v4 variant ID, such as 12-102840493-G-A, with optional chr prefix. Sends the normalized ID to the ClinGen Allele Registry.',
+  ),
+  hgvs: optionalText.describe(
+    'Accession-qualified HGVS or a ClinVar-style label, including the reference version where applicable. Checks the exact label before normalizing the accession and annotations. Only a standalone expression is sent to the ClinGen Allele Registry on a mirror miss.',
   ),
   condition: optionalText.describe(
-    'MONDO ID in MONDO: or MONDO_ form, or literal condition name tokens.',
+    'Condition name words or seven MONDO digits, alone, after MONDO followed by a colon, underscore, dash or space, or in an OBO PURL.',
   ),
   classification: optionalText.describe(
     'Pathogenic, Likely Pathogenic (LP), Uncertain Significance (VUS), Likely Benign (LB) or Benign. Case-insensitive.',
@@ -64,7 +71,7 @@ const filterShape = {
       'Expand bare criterion_met and criterion_not_met codes to all observed strengths. Defaults to exact matching. Suffixed codes stay exact. Use the criterion_codes reference topic for observed codes.',
     ),
   vcep: optionalText.describe(
-    'Exact Variant Curation Expert Panel name from clingen_list_reference with topic vceps. Case-insensitive.',
+    'Full or short panel name from clingen_list_reference topic vceps. The VCEP or Variant Curation Expert Panel suffix is optional.',
   ),
   published_since: z.iso
     .date()
@@ -85,7 +92,7 @@ const filterShape = {
 /** Search classification headers with optional exact allele, gene, condition and evidence criteria selectors. */
 export const searchVariantClassifications = tool('clingen_search_variant_classifications', {
   description:
-    'Search ClinGen Evidence Repository variant classifications by gene, allele, condition, assertion, evidence code, expert panel or publication date. Exact HGVS uses a live Allele Registry lookup when absent from the classification snapshot. Pass returned UUIDs to clingen_get_variant_classifications for live criterion assessments.',
+    'Search ClinGen Evidence Repository variant classifications by gene, allele, condition, assertion, evidence code, expert panel or publication date. Filters intersect. rsIDs, gnomAD v4 IDs and HGVS absent from the snapshot require live Allele Registry lookups. Pass returned UUIDs to clingen_get_variant_classifications for live criterion assessments.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.strictObject({
     ...filterShape,
@@ -118,7 +125,9 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
         caid: text.describe(
           'CAid supplied for the search. A CAid inferred from HGVS appears in resolution.',
         ),
-        hgvs: text.describe('Exact HGVS expression supplied for the search.'),
+        hgvs: text.describe('Effective HGVS expression used for the search.'),
+        rsid: text.describe('Normalized dbSNP rsID.'),
+        gnomad_id: text.describe('Normalized GRCh38 gnomAD v4 variant ID.'),
         condition: text.describe('MONDO ID or normalized condition text supplied for the search.'),
         classification: text.describe(
           'Normalized pathogenicity assertion supplied for the search.',
@@ -139,7 +148,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       .describe('Normalized selectors and field selection used to produce the page.'),
     resolution: resolutionSchema
       .optional()
-      .describe('Lookup outcome when the search included HGVS.'),
+      .describe('HGVS outcome and Registry mappings for rsid and gnomad_id when supplied.'),
     empty_filters: z
       .array(z.string())
       .describe(
@@ -172,7 +181,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects HGVS or resolves it to a protein allele without usable ClinVar links.',
+      when: 'A selector is missing or invalid, a gene symbol is ambiguous, or the Allele Registry rejects an input or resolves HGVS to a protein allele without usable ClinVar links.',
       recovery: 'Check the accepted selector forms in the tool input schema.',
     },
     {
@@ -200,7 +209,7 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       reason: 'allele_resolution_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       thrownBy: 'service',
-      when: 'An HGVS expression could not be resolved locally and the Allele Registry lookup failed.',
+      when: 'The Allele Registry lookup for HGVS, rsid or gnomad_id failed or returned incomplete data.',
       recovery:
         'Retry clingen_search_variant_classifications, or search by CAid or ClinVar Variation ID if available.',
     },
@@ -211,12 +220,19 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       supplied.gene &&
       (digits.test(supplied.gene) ? `HGNC:${supplied.gene}` : supplied.gene.toUpperCase());
     const caid = supplied.caid?.toUpperCase();
-    const conditionInput = normalizeMondoAlias(supplied.condition);
-    const condition =
-      conditionInput &&
-      (/^mondo:/i.test(conditionInput)
-        ? conditionInput.toUpperCase()
-        : conditionInput.toLowerCase());
+    const rsid = supplied.rsid && normalizeRsid(supplied.rsid);
+    const gnomad_id = supplied.gnomad_id && normalizeGnomad(supplied.gnomad_id);
+    if (supplied.rsid && !rsid)
+      throw ctx.fail(
+        'invalid_filter',
+        'For rsid, use rs followed by a dbSNP number from 1 through 4294967295.',
+      );
+    if (supplied.gnomad_id && !gnomad_id)
+      throw ctx.fail(
+        'invalid_filter',
+        'For gnomad_id, use GRCh38 chromosome-position-ref-alt with distinct DNA alleles, such as 12-102840493-G-A.',
+      );
+    const condition = normalizeMondoAlias(supplied.condition, 'condition');
     const assertion = supplied.classification?.toLowerCase();
     let clinvar = supplied.clinvar_variation_id;
     if (clinvar && !digits.test(clinvar)) {
@@ -238,7 +254,8 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       gene,
       caid,
       condition,
-      hgvs: supplied.hgvs?.trim() ? supplied.hgvs : undefined,
+      rsid,
+      gnomad_id,
       clinvar_variation_id: clinvar,
       classification: assertion && (classificationAliases.get(assertion) ?? assertion),
       criterion_met: supplied.criterion_met?.toUpperCase(),
@@ -257,6 +274,8 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
       ![
         gene,
         caid,
+        rsid,
+        gnomad_id,
         condition,
         hgvs,
         clinvar,
@@ -274,9 +293,6 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     }
     if (caid && !/^CA\d+$/.test(caid)) {
       throw ctx.fail('invalid_filter', 'For caid, provide CA followed by digits.');
-    }
-    if (condition?.startsWith('MONDO:') && !/^MONDO:\d{7}$/.test(condition)) {
-      throw ctx.fail('invalid_filter', 'For condition, provide MONDO: followed by seven digits.');
     }
     if (
       normalizedAssertion &&
@@ -300,35 +316,60 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
           'The Evidence Repository classification mirror is unavailable.',
         );
     };
-    const local = readView((view) => {
+    const selectHgvs = (view: ReadView) => {
+      if (!hgvs) return;
       const ready = view.ready(['classifications']);
-      if (hgvs !== undefined && (!ready || !hasHgvs(view, hgvs))) {
-        if (!isRegistryHgvs(hgvs))
-          throw ctx.fail(
-            'invalid_filter',
-            'For hgvs, use a standalone accession-qualified HGVS expression.',
-          );
-        requireSnapshot(view, ready);
+      if (ready && hasHgvs(view, hgvs)) return { expression: hgvs, mirrored: true };
+      const candidates = hgvsCandidates(hgvs);
+      if (ready && candidates && candidates.label !== hgvs && hasHgvs(view, candidates.label))
+        return { expression: candidates.label, mirrored: true };
+      const expression = candidates?.expression;
+      if (!expression || !isRegistryHgvs(expression))
+        throw ctx.fail(
+          'invalid_filter',
+          'For hgvs, use an accession-qualified HGVS expression or a ClinVar-style label.',
+        );
+      return { expression, mirrored: ready && expression !== hgvs && hasHgvs(view, expression) };
+    };
+    const local = readView((view) => {
+      const selected = selectHgvs(view);
+      requireSnapshot(view, view.ready(['classifications']));
+      if (rsid || gnomad_id || (selected && !selected.mirrored)) {
         resolveVariantGene(view, gene);
         return {
           kind: 'registry' as const,
-          hgvs,
+          selected,
           generation: view.generation(classificationsSources),
         };
       }
-      requireSnapshot(view, ready);
       return {
         kind: 'local' as const,
-        result: variants(view, filters, hgvs ? { resolved_via: 'mirror_hgvs' } : undefined, {
-          limit,
-          cursor,
-        }),
+        result: variants(
+          view,
+          filters,
+          hgvs ? { resolved_via: 'mirror_hgvs' } : undefined,
+          { limit, cursor },
+          selected?.expression,
+        ),
       };
     });
     if (local.kind === 'local') return local.result;
-    const resolved = await resolveHgvs(local.hgvs, ctx.signal);
+    const resolved = await resolveAlleles(
+      { hgvs: local.selected?.mirrored ? undefined : local.selected?.expression, rsid, gnomad_id },
+      ctx.signal,
+    );
     if ('rejected' in resolved) {
       const { errorType, message } = resolved.rejected;
+      if (resolved.selector === 'gnomad_id') {
+        throw ctx.fail(
+          'invalid_filter',
+          `Allele Registry rejected gnomad_id (${errorType}): ${message}`,
+          {
+            errorType,
+            recovery: { hint: 'Check the GRCh38 position and reference allele in gnomad_id.' },
+          },
+        );
+      }
       throw ctx.fail('invalid_filter', `Allele Registry rejected hgvs (${errorType}): ${message}`, {
         errorType,
         recovery: {
@@ -347,16 +388,27 @@ export const searchVariantClassifications = tool('clingen_search_variant_classif
     }
     return readView((view) => {
       requireSnapshot(view, view.ready(['classifications']));
-      if (cursor && local.generation !== view.generation(classificationsSources)) {
+      const changed = local.generation !== view.generation(classificationsSources);
+      if (cursor && changed) {
         throw ctx.fail(
           'invalid_cursor',
           'The classification snapshot changed. Restart without the cursor.',
         );
       }
-      const resolution = hasHgvs(view, local.hgvs)
-        ? { resolved_via: 'mirror_hgvs' as const }
+      const selected = changed ? selectHgvs(view) : local.selected;
+      if (local.selected?.mirrored && !selected?.mirrored)
+        throw ctx.fail(
+          'allele_resolution_unavailable',
+          'The mirrored HGVS match disappeared during the lookup. Retry the search.',
+        );
+      const resolution = selected?.mirrored
+        ? {
+            resolved_via: 'mirror_hgvs' as const,
+            rsid: resolved.rsid,
+            gnomad_id: resolved.gnomad_id,
+          }
         : resolved;
-      return variants(view, filters, resolution, { limit, cursor });
+      return variants(view, filters, resolution, { limit, cursor }, selected?.expression);
     });
   },
 });

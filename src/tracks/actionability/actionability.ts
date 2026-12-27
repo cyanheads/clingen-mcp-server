@@ -19,7 +19,7 @@ CREATE INDEX IF NOT EXISTS action_pair_doc ON action_pair(context,doc);
 CREATE INDEX IF NOT EXISTS action_pair_hgnc ON action_pair(hgnc,context,doc);
 CREATE INDEX IF NOT EXISTS action_pair_mondo ON action_pair(mondo,context,doc);
 CREATE INDEX IF NOT EXISTS action_pair_omim ON action_pair(omim,context,doc);
-CREATE VIRTUAL TABLE IF NOT EXISTS action_names USING fts5(title,disease);
+CREATE VIRTUAL TABLE IF NOT EXISTS action_names USING fts5(title,disease, tokenize='unicode61 remove_diacritics 2 separators ''ʼ''');
 `;
 
 const tsvRow = z.object({
@@ -254,6 +254,13 @@ export const actionabilityCohorts: Cohort[] = (['adult', 'pediatric'] as const).
         block.release.number,
         r.metadata?.lastUpdated,
       );
+      // Some consensus rows repeat an older search. Use the dates from the matching summary.
+      let latest: number | undefined;
+      for (const date of block.searchDates ?? []) {
+        const time = Date.parse(date);
+        if (!Number.isFinite(time)) throw new Error('Invalid Actionability search date');
+        if (latest === undefined || latest < time) latest = time;
+      }
       const record: Curation = {
         context,
         curation_id: r.docId,
@@ -263,6 +270,8 @@ export const actionabilityCohorts: Cohort[] = (['adult', 'pediatric'] as const).
         context_iri: block['@id'],
         release: block.release.number ?? null,
         release_date: block.release.date,
+        latest_search_date:
+          latest === undefined ? null : new Date(latest).toISOString().slice(0, 10),
         status: block.status,
         retracted: block.status.overall === 'Retracted',
         subjects,

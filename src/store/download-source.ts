@@ -20,7 +20,7 @@ export const sourceUrls = {
   dosage_region_grch37: `${ftp}/ClinGen_region_curation_list_GRCh37.tsv`,
   dosage_region_grch38: `${ftp}/ClinGen_region_curation_list_GRCh38.tsv`,
   mondo_titles: `${ftp}/mondo_titles.tsv`,
-  dosage_web: `${kb}/gene-dosage/download`,
+  dosage_web: `${kb}/gene-dosage/downloadall`,
   actionability_adult: `${ac}/Adult/api/summ`,
   actionability_pediatric: `${ac}/Pediatric/api/summ`,
   consensus_adult: `${ac}/Adult/api/summ/assertion?format=tsv`,
@@ -45,7 +45,7 @@ export type Candidate =
 
 const firstHeader: Partial<Record<SourceId, string>> = {
   validity: 'GENE SYMBOL',
-  dosage_web: 'GENE SYMBOL',
+  dosage_web: 'GENE/REGION',
   dosage_gene_grch37: '#Gene Symbol',
   dosage_gene_grch38: '#Gene Symbol',
   dosage_region_grch37: '#ISCA ID',

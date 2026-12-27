@@ -22,9 +22,10 @@ export function dosageSources(assembly: DosageAssembly) {
 const schema = `
   CREATE TABLE IF NOT EXISTS dosage_entity (
     assembly TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
-    hgnc_id TEXT, record_json TEXT NOT NULL, PRIMARY KEY (assembly, kind, entity_id)
+    hgnc_id TEXT, evaluated_ms INTEGER, record_json TEXT NOT NULL, PRIMARY KEY (assembly, kind, entity_id)
   );
   CREATE INDEX IF NOT EXISTS dosage_hgnc ON dosage_entity(assembly, hgnc_id);
+  CREATE VIRTUAL TABLE IF NOT EXISTS dosage_region_names USING fts5(assembly UNINDEXED, entity_id UNINDEXED, region_name);
   CREATE TABLE IF NOT EXISTS dosage_symbol (
     assembly TEXT NOT NULL, entity_id TEXT NOT NULL, symbol TEXT NOT NULL,
     PRIMARY KEY (assembly, entity_id, symbol)
@@ -107,7 +108,8 @@ function joinWebGenes(
 }
 
 function materialize(db: SqlDb, assembly: DosageAssembly, groups: Map<string, DosageInput[]>) {
-  const insertEntity = db.prepare('INSERT INTO dosage_entity VALUES (?, ?, ?, ?, ?)');
+  const insertEntity = db.prepare('INSERT INTO dosage_entity VALUES (?, ?, ?, ?, ?, ?)');
+  const insertRegion = db.prepare('INSERT INTO dosage_region_names VALUES (?, ?, ?)');
   const insertSymbol = db.prepare('INSERT INTO dosage_symbol VALUES (?, ?, ?)');
   const insertLocation = db.prepare('INSERT INTO dosage_location VALUES (?, ?, ?, ?, ?, ?)');
   const insertAssertion = db.prepare('INSERT INTO dosage_assertion VALUES (?, ?, ?, ?, ?)');
@@ -124,10 +126,12 @@ function materialize(db: SqlDb, assembly: DosageAssembly, groups: Map<string, Do
     } = primary;
     const web = rows.find((row) => row.assertion.source === 'dosage_web');
     const locations = rows
-      .flatMap((row) => (row.location ? [row.location] : []))
+      .flatMap((row) => (row !== web && row.location ? [row.location] : []))
       .sort(
         (a, b) => a.chromosome.localeCompare(b.chromosome) || a.start - b.start || a.end - b.end,
       );
+    // A single web location cannot replace or extend an FTP pseudoautosomal pair.
+    if (!locations.length && web?.location) locations.push(web.location);
     const assertions = Array.from(
       new Map(rows.map((row) => [JSON.stringify(row.assertion), row.assertion])).values(),
     );
@@ -146,8 +150,10 @@ function materialize(db: SqlDb, assembly: DosageAssembly, groups: Map<string, Do
       record.kind,
       key,
       record.hgnc_id ?? null,
+      record.evaluation_date ? Date.parse(record.evaluation_date) : null,
       JSON.stringify({ ...record, ...(anomalies.length > 0 && { anomalies }) }),
     );
+    if (record.region_name) insertRegion.run(assembly, key, record.region_name);
     for (const symbol of new Set(
       rows.flatMap((row) => (row.gene ? [row.gene.trim().toLowerCase()] : [])),
     )) {
@@ -179,6 +185,7 @@ export const dosageCohorts: Cohort[] = dosageAssemblies.map((assembly) => {
     schema,
     rebuild(db, inputs) {
       for (const table of [
+        'dosage_region_names',
         'dosage_assertion',
         'dosage_location',
         'dosage_symbol',
@@ -195,7 +202,7 @@ export const dosageCohorts: Cohort[] = dosageAssemblies.map((assembly) => {
       if (web) {
         joinWebGenes(
           db,
-          webDosage(web),
+          webDosage(web, assembly),
           genes ? [...ftpDosage(db, genes, geneSource, mondo)] : [],
           groups,
         );

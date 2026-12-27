@@ -217,7 +217,7 @@ export const variantsCohort: Cohort = {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS variant_criterion_uuid ON variant_criterion(uuid);
     CREATE VIRTUAL TABLE IF NOT EXISTS variant_name USING fts5(
-      uuid UNINDEXED, title, condition, tokenize='unicode61 remove_diacritics 0'
+      uuid UNINDEXED, condition, tokenize='unicode61 remove_diacritics 2 separators ''ʼ'''
     );
   `,
   rebuild(db, inputs) {
@@ -227,7 +227,7 @@ export const variantsCohort: Cohort = {
     const input = inputs.get('classifications');
     if (input === undefined) return;
     const append = db.prepare('INSERT INTO variant_classification VALUES(?,?,?,?,?,?,?,?,?,?,?)');
-    const names = db.prepare('INSERT INTO variant_name VALUES(?,?,?)');
+    const names = db.prepare('INSERT INTO variant_name VALUES(?,?)');
     const hgvs = db.prepare('INSERT OR IGNORE INTO variant_hgvs VALUES(?,?)');
     const criteria = db.prepare('INSERT OR IGNORE INTO variant_criterion VALUES(?,?,?)');
     const genes = new Map<string, string | null>();
@@ -250,7 +250,7 @@ export const variantsCohort: Cohort = {
         row.retracted === null ? null : Number(row.retracted),
         JSON.stringify(row),
       );
-      names.run(row.uuid, row.title, row.condition);
+      names.run(row.uuid, row.condition);
       for (const expression of row.hgvs) hgvs.run(expression, row.uuid);
       for (const code of row.criteria_met) criteria.run('met', code.trim().toUpperCase(), row.uuid);
       for (const code of row.criteria_not_met)

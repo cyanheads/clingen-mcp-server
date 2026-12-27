@@ -34,9 +34,37 @@ export const paginationOutput = {
 /** A bound filter fragment and its user-facing name. */
 export type Predicate = { name: string; sql: string; bindings: (string | number)[] };
 
-/** Convert an exact OBO-form MONDO identifier without changing literal search text. */
-export function normalizeMondoAlias(input: string | undefined): string | undefined {
-  return input?.replace(/^mondo_(\d{7})$/i, 'MONDO:$1');
+/** Keep name tokens distinct from identifiers, including the extra OMIM lookup on actionability. */
+export function normalizeMondoAlias(
+  input: string | undefined,
+  selector: 'disease' | 'condition' | 'actionability',
+): string | undefined {
+  if (!input) return;
+  const mondo =
+    /^(?:MONDO(?:\s*[:_-]\s*|\s+)|https?:\/\/purl\.obolibrary\.org\/obo\/MONDO_)?(\d{7})$/i.exec(
+      input,
+    );
+  if (mondo) return `MONDO:${mondo[1]}`;
+  const action = selector === 'actionability';
+  if (action) {
+    const omim = /^(?:OMIM(?:\s*[:_-]\s*|\s+))?(\d{6})$/i.exec(input);
+    if (omim) return `OMIM:${omim[1]}`;
+  }
+  if (
+    /^\d{6,}$/.test(input) ||
+    (action && /^\d+$/.test(input)) ||
+    /^(?:MONDO|O?MIM|ORPHA(?:NET)?|DOID|UMLS|MEDGEN|GARD)(?:\s*[:_]|[-\s]*[a-z]*\d+$)/i.test(
+      input,
+    ) ||
+    /^https?:\/\/purl\.obolibrary\.org\/obo\//i.test(input)
+  ) {
+    const field = selector === 'disease' ? selector : 'condition';
+    throw validationError(
+      `For ${field}, use disease words or seven MONDO digits alone, with MONDO:, MONDO_, MONDO- or MONDO and a space, or in an OBO PURL.${action ? ' A six-digit OMIM ID is also accepted.' : ''}`,
+      { reason: 'invalid_filter' },
+    );
+  }
+  return action ? input : input.toLowerCase();
 }
 
 /** Retain the ordered ID list while exposing the corresponding approved symbols. */
@@ -73,22 +101,27 @@ export const geneResolutions = z
 
 /** Normalize gene selectors, keeping unknown symbols available to the source-symbol indexes. */
 export function geneSelectors(view: ReadView, inputs: string[]) {
-  const selected = inputs.map((input) => {
-    const gene = input.trim().toUpperCase();
-    if (/^(?:HGNC:)?\d+$/.test(gene))
-      return { input, gene: gene.replace(/^(?:HGNC:)?0*(\d+)$/, 'HGNC:$1') };
-    if (!/^[A-Z][A-Z0-9._@-]*$/.test(gene))
-      throw validationError('Provide an HGNC symbol or ID.', { reason: 'invalid_filter' });
-    return { input, gene };
+  const normalized = inputs.map((input) => {
+    const value = input.trim().toUpperCase();
+    const id = /^(?:HGNC:)?(\d+)$/.exec(value)?.[1];
+    return id ? `HGNC:${id.replace(/^0+(?=\d)/, '')}` : value;
   });
-  const genes = selected.map(({ gene }) => gene);
-  const resolved = view.resolveGenes(genes);
+  const resolved = view.resolveGenes(normalized);
+  const genes: string[] = [];
   const ids = new Set<string>();
   const symbols = new Set<string>();
   const unresolved = new Set<string>();
   const notices: string[] = [];
-  for (const [index, gene] of genes.entries()) {
+  const skipped: string[] = [];
+  const selected = inputs.map((input, index) => {
+    const gene = normalized[index];
     const match = resolved[index];
+    // Some approved historical aliases contain punctuation outside the symbol grammar.
+    if (!gene || (!match && !/^(?:HGNC:\d+|[A-Z][A-Z0-9._@-]*)$/.test(gene))) {
+      skipped.push(JSON.stringify(input));
+      return { input, gene: null };
+    }
+    genes.push(gene);
     if (match === null) unresolved.add(gene);
     if (match && 'candidates' in match) {
       notices.push(
@@ -97,6 +130,16 @@ export function geneSelectors(view: ReadView, inputs: string[]) {
     } else if (gene.startsWith('HGNC:')) ids.add(gene);
     else if (match) ids.add(match.id);
     else symbols.add(gene.toLowerCase());
+    return { input, gene };
+  });
+  if (skipped.length) {
+    const rejected = skipped.join(', ');
+    if (!genes.length)
+      throw validationError(
+        `Provide at least one HGNC symbol or ID. Invalid entries: ${rejected}.`,
+        { reason: 'invalid_filter' },
+      );
+    notices.unshift(`Not HGNC symbols or IDs, skipped: ${rejected}.`);
   }
   return { genes, ids: [...ids], symbols: [...symbols], notices, resolved, selected, unresolved };
 }
@@ -129,6 +172,7 @@ export function geneDiagnostics(
   const missStatus = complete ? 'unmatched' : 'coverage_incomplete';
   const details = selection.selected.map<NonNullable<z.infer<typeof geneResolutions>>[number]>(
     ({ input, gene }, index) => {
+      if (gene === null) return { input, status: 'unmatched', hgnc_id: null, symbol: null };
       const match = selection.resolved[index];
       if (match && 'id' in match)
         return { input, status: 'resolved', hgnc_id: match.id, symbol: match.symbol };

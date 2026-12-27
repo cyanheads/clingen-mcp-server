@@ -40,6 +40,7 @@ const outcome = outcomeGroup.extend({ scoringGroups: z.array(outcomeGroup).optio
 const sourceContext = z.object({
   '@id': text,
   release: z.object({ number: maybe, date: text }),
+  searchDates: z.array(text).optional(),
   status: z.record(text, text),
   genes: z.array(z.object({ gene: text, geneOmim: maybe, diseases: z.array(disease) })).optional(),
   variants: z
@@ -138,6 +139,9 @@ export const curationSchema = z
     context_iri: text.describe('Context-specific SEPIO document IRI.'),
     release: nullable.describe('Published release number when provided.'),
     release_date: text.describe('Published release date.'),
+    latest_search_date: nullable.describe(
+      'Most recent evidence search by this panel, as a UTC calendar date (YYYY-MM-DD), or null when unpublished.',
+    ),
     status: z.record(text, text).describe('Original stage statuses from the curation summary.'),
     retracted: z.boolean().describe('Whether the working group retracted this curation.'),
     subjects: z.array(subjectSchema).describe('All subject–disease pairs in this curation.'),

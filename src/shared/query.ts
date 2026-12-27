@@ -71,7 +71,9 @@ export function sourceMeta(view: ReadView, ids?: readonly SourceId[]) {
 
 /** Quotes caller tokens as literals in FTS5's expression language. */
 export function ftsTokens(value: string): string {
-  const tokens = value.match(/[\p{L}\p{M}\p{N}]+/gu);
+  const tokens = value
+    .replaceAll(/([\p{L}\p{M}\p{N}])['’ʼ]s(?![\p{L}\p{M}\p{N}])/giu, '$1')
+    .match(/[\p{L}\p{M}\p{N}]+/gu);
   if (!tokens)
     throw validationError('The name filter needs at least one letter or number.', {
       reason: 'invalid_filter',
