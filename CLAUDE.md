@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/clingen-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,7 +13,7 @@
 
 ## Server overview
 
-Seven read-only tools cover ClinGen gene–disease validity, dosage sensitivity, Adult and Pediatric actionability, and Evidence Repository variant classifications. Bulk reads come from a local SQLite mirror of 13 ClinGen and HGNC bulk feeds; only `clingen_get_variant_classifications` (criterion evidence and version history) and `clingen_search_variant_classifications` (HGVS resolution through the Allele Registry) call upstream live. See [docs/design.md](docs/design.md) for source and response contracts and [README.md](README.md) for installation.
+Eight read-only tools cover ClinGen gene–disease validity, dosage sensitivity, Adult and Pediatric actionability, variant classifications and released panel rules. The SQLite mirror holds 13 ClinGen and HGNC bulk feeds. Live reads cover optional actionability evidence, Allele Registry resolution (HGVS misses, rsIDs and gnomAD v4 IDs), Evidence Repository assessments and history, and Criteria Specification Registry releases. See [docs/design.md](docs/design.md) for source and response contracts and [README.md](README.md) for installation.
 
 ---
 
@@ -66,7 +66,7 @@ const name = 'clingen_get_gene_validity';
 
 export const getGeneValidityTool = tool(name, {
   description:
-    'Find published ClinGen gene–disease validity assertions by gene, disease, classification, inheritance or exact panel. Use report URLs for assertion evidence and scores.',
+    'Find published ClinGen gene–disease validity assertions by gene, disease, classification, inheritance, exact panel or classification date. Use report URLs for assertion evidence and scores.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.strictObject({ ...selectors, ...paginationInput }),
   output: z.object({
@@ -123,11 +123,11 @@ export const getGeneValidityTool = tool(name, {
 });
 ```
 
-`clingen_get_variant_classifications` (`get-variant-classifications.tool.ts`) is the reference for per-item outcomes and cancellable live calls through `ctx.signal`. Malformed UUIDs stay in their own item results and valid IDs in the batch still resolve. Variant search distinguishes a Registry rejection of the HGVS selector from an unavailable Registry.
+`clingen_get_variant_classifications` (`get-variant-classifications.tool.ts`) is the reference for per-item outcomes and cancellable live calls through `ctx.signal`. Malformed UUIDs stay in their own item results and valid IDs in the batch still resolve. Variant search distinguishes a Registry rejection of a supplied identifier from an unavailable Registry.
 
 ### Mirror reads and live calls
 
-- Compute page rows, totals, and source metadata in one read transaction. Close the transaction before making a live request.
+- Compute page rows, totals, and source metadata in one read transaction. Close the transaction before making a live request. Schema v3 rebuilds earlier mirrors from upstream. Preserve the distinction between unavailable mirror coverage and a failed live read.
 - Return the same result data on both MCP output surfaces. Preserve source conflicts, original wording, and the distinction between a published negative curation, a complete miss, and unavailable data.
 - `CLINGEN_MIRROR_DIR` overrides the per-user directory and must be absolute and writable. A blank value uses the default. The database owns refresh coordination and published generations.
 
@@ -173,7 +173,7 @@ Handlers receive a unified `ctx` object. Key properties for this server:
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
 | `ctx.fail` | Throws a failure typed against the tool's `errors[]` reasons (see Errors). |
-| `ctx.signal` | `AbortSignal` for cancellation. Pass it to every live Evidence Repository and Allele Registry request. |
+| `ctx.signal` | `AbortSignal` for cancellation. Pass it to every live request, including queue waits and retries. |
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
 
 The mirror is shared, public data read through `readView`, and no tool asks the caller for more input, so `ctx.state`, `ctx.requestInput`, `ctx.inputs`, and `ctx.enrich` go unused. The framework CLAUDE.md documents the full interface.
@@ -205,7 +205,7 @@ handler({ topic }, ctx) {
 
 **Declare contracts inline on each tool.** The contract is part of the tool's public surface — one file should give the full picture. Don't extract a shared `errors[]` constant; per-tool repetition is the intended cost of locality.
 
-**Shared reasons from the store and tracks.** `src/store/` and `src/tracks/` have no `ctx.fail`; they throw factories carrying `data: { reason }` — `mirror_database` for SQLite failures, `invalid_filter` and `invalid_cursor` from the shared query helpers, `allele_resolution_unavailable` from the Allele Registry client. Each tool that lets one propagate declares that reason, marked `thrownBy: 'service'` when its handler never throws it directly, so the caller still gets the recovery hint.
+**Shared reasons from the store and tracks.** `src/store/` and `src/tracks/` have no `ctx.fail`; they throw factories carrying `data: { reason }` — `mirror_database` for SQLite failures, `invalid_filter` and `invalid_cursor` from the shared query helpers, `allele_resolution_unavailable` from the Allele Registry client and `registry_unavailable` from the Criteria Specification Registry client. Each tool that lets one propagate declares that reason, marked `thrownBy: 'service'` when its handler never throws it directly, so the caller still gets the recovery hint.
 
 **Fallback (no contract entry fits):** throw via factories or plain `Error`.
 
@@ -235,14 +235,15 @@ src/
   index.ts                              # createApp() entry point, cohort registration, mirror:* commands
   refresh-worker.ts                     # Background refresh child: cold-start build, daily under HTTP
   mcp-server/
-    tools/definitions/                  # 7 tool definitions (*.tool.ts)
+    tools/definitions/                  # 8 tool definitions (*.tool.ts)
   tracks/
     curation-query.ts                   # Shared selector, count, and pagination helpers
     curation-table.ts                   # Named fields in ClinGen delimited reports
+    panel.ts                            # Whole-panel selection and suggestions for GCEP and VCEP names
     validity/                           # Gene–disease validity parsing, materialization, queries
     dosage/                             # Dosage sensitivity: gene and region lists, web export, score vocabularies
-    actionability/                      # Adult and Pediatric curations and the consensus join
-    variants/                           # Evidence Repository classifications, HGVS checks, live SEPIO, version history and Allele Registry clients
+    actionability/                      # Adult and Pediatric curations, consensus join and live evidence
+    variants/                           # Classifications, SEPIO, version history, Allele and Criteria Specification Registry clients
   store/
     mirror-store.ts                     # Schema, refresh lease, publication, read views, verification
     download-source.ts                  # Fixed source URLs and bulk download validation
@@ -341,7 +342,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |

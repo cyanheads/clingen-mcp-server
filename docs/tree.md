@@ -1,6 +1,6 @@
 # clingen-mcp-server - Directory Structure
 
-Generated on: 2026-12-26 06:40:55
+Generated on: 2026-12-27 15:25:22
 
 ```text
 clingen-mcp-server/
@@ -135,7 +135,6 @@ clingen-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -150,6 +149,7 @@ clingen-mcp-server/
 │   │   └── tools/
 │   │       └── definitions/
 │   │           ├── get-actionability.tool.ts
+│   │           ├── get-criteria-specification.tool.ts
 │   │           ├── get-dosage-sensitivity.tool.ts
 │   │           ├── get-gene-validity.tool.ts
 │   │           ├── get-variant-classifications.tool.ts
@@ -171,7 +171,8 @@ clingen-mcp-server/
 │   │   ├── actionability/
 │   │   │   ├── actionability.ts
 │   │   │   ├── assertions.ts
-│   │   │   └── curation.ts
+│   │   │   ├── curation.ts
+│   │   │   └── evidence.ts
 │   │   ├── dosage/
 │   │   │   ├── dosage-input.ts
 │   │   │   ├── dosage-record.ts
@@ -181,14 +182,17 @@ clingen-mcp-server/
 │   │   │   └── validity.ts
 │   │   ├── variants/
 │   │   │   ├── classifications.ts
+│   │   │   ├── criteria-registry.ts
 │   │   │   ├── hgvs.ts
 │   │   │   ├── live-evidence.ts
 │   │   │   ├── live-request.ts
+│   │   │   ├── registry-ids.ts
 │   │   │   ├── sepio.ts
 │   │   │   ├── variant-queries.ts
 │   │   │   └── version-history.ts
 │   │   ├── curation-query.ts
-│   │   └── curation-table.ts
+│   │   ├── curation-table.ts
+│   │   └── panel.ts
 │   ├── index.ts
 │   └── refresh-worker.ts
 ├── tests/
@@ -206,6 +210,8 @@ clingen-mcp-server/
 │   │   ├── refresh-worker.test.ts
 │   │   └── sqlite-runtime.test.ts
 │   └── variants/
+│       ├── criteria-specification.test.ts
+│       ├── live-request.test.ts
 │       ├── variant-contract.test.ts
 │       └── version-history.test.ts
 ├── .dockerignore
