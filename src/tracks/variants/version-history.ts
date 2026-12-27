@@ -1,17 +1,10 @@
 /** src/tracks/variants/version-history.ts — Evidence Repository versions and previous classifications. */
 import { z } from '@cyanheads/mcp-ts-core';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import { type FetchResult, getJson } from './live-request.js';
+import { createLivePacer, type FetchResult, getJson } from './live-request.js';
 
 // Kept apart from the criteria pacer, so history never takes its slots, queue or cooldown.
-const historyPacer = createPacer({
-  name: 'clingen-history',
-  maxConcurrent: 2,
-  minStartGapMs: 150,
-  maxQueueDepth: 40,
-  cooldown: { baseMs: 500, maxMs: 3_000 },
-});
+const historyPacer = createLivePacer('clingen-history');
 /** Covers every history request of one tool call, queueing and retries included. */
 const historyBudgetMs = 5_000;
 const maxHistoryBytes = 8 * 1024 * 1024;
