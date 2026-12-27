@@ -197,7 +197,10 @@ it.each([
   { tool: validity, bound: 'classified_since' },
   { tool: variants, bound: 'published_since' },
 ])('rejects non-calendar values for $bound', async ({ tool, bound }) => {
-  for (const value of ['', '2025-1-02', '2025-02-29', '2025-04-31', '2025-01-02T00:00:00Z']) {
+  const blank = await runToolContract(tool, { [bound]: '' });
+  expect(blank.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_filter' } } });
+  expect(text(blank)).toContain('at least one');
+  for (const value of [' ', '2025-1-02', '2025-02-29', '2025-04-31', '2025-01-02T00:00:00Z']) {
     const invalid = await runToolContract(tool, { [bound]: value });
     expect(invalid.isError).toBe(true);
     expect(invalid.structuredContent).toMatchObject({
